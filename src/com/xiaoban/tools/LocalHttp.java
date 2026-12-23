@@ -40,19 +40,19 @@ final class LocalHttp {
         } finally { c.disconnect(); }
     }
 
-    static String post(String token, String cmd, boolean probe) throws Exception {
-        HttpURLConnection c = open("/run", token, probe ? 4500 : 150000);
+    static String post(String token, String cmd, CommandScheduler.Kind kind) throws Exception {
+        HttpURLConnection c = open("/run", token, kind.readMs);
         try {
             c.setRequestMethod("POST");
             c.setDoOutput(true);
             c.setRequestProperty("Content-Type", "application/json");
-            byte[] body = new JSONObject().put("cmd", cmd).put("timeout", probe ? 3 : 120)
+            byte[] body = new JSONObject().put("cmd", cmd).put("timeout", kind.seconds)
                     .toString().getBytes(StandardCharsets.UTF_8);
             c.setFixedLengthStreamingMode(body.length);
             try (OutputStream out = c.getOutputStream()) { out.write(body); }
             int code = c.getResponseCode();
             if (code < 200 || code >= 300) throw new IOException("HTTP " + code);
-            return read(c.getInputStream(), probe ? 8192 : 4 * 1024 * 1024);
+            return read(c.getInputStream(), kind == CommandScheduler.Kind.PROBE ? 8192 : 4 * 1024 * 1024);
         } finally { c.disconnect(); }
     }
 }

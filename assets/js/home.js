@@ -35,8 +35,12 @@
   function deriveAlerts(){
     var a = [];
     if(XB.checked===false) return a;
+    if(XB.apps && XB.apps.needsMilletChoice && XB.apps.needsMilletChoice()){
+      a.push({lv:"info",text:"需要维护小米后台白名单吗？",sub:"升级后默认关闭，原有名单保留",
+              act:"Apps.chooseMillet()",btn:"选择"});
+    }
     if(!XB.online){
-      a.push({ lv:"high", text:"服务没连上（cmdserver 没响）", sub:"打开一下 Termux 就回来了",
+      a.unshift({ lv:"high", text:"命令服务没连上", sub:"打开 Termux 后点右上角重试",
                act:"Stat.openTermux()", btn:"打开 Termux" });
       return a;
     }
@@ -56,10 +60,8 @@
         a.push({ lv:"info", text:t, act:"XB.nav.goto('dl')", btn:"去看看" });
       }
     }
-    if(dl.status==="stale") a.push({lv:"warn",text:"下载状态已过期",act:"XB.nav.goto('dl')",btn:"重试"});
+    if(dl.status==="stale" && dl.data && (dl.data.numActive || dl.data.numWaiting)) a.push({lv:"warn",text:"下载状态已过期",act:"XB.nav.goto('dl')",btn:"重试"});
     var h = XB.store.get("health");
-    if(h.status==="ok" && h.data && h.data.optional && h.data.okN<h.data.total)
-      a.push({lv:"info",text:"命令正常，另有 "+(h.data.total-h.data.okN)+" 项未确认",act:"XB.nav.goto('stat')",btn:"看体检"});
     if(h.status === "ok" && h.data && h.data.okN < h.data.total && !h.data.optional){
       var down = [];
       for(var p in (h.data.up || {})) if(h.data.up[p] === false) down.push(p);
@@ -93,7 +95,7 @@
     mount: function(root){
       root.innerHTML = '<div id="homeBody"></div>';
       XB.store.sub(function(){ if(visible && !document.hidden) Home.render(); });
-      XB.onConnect(function(on){ if(visible){ Home.render(); if(on) Home.poll(); } });
+      XB.onConnect(function(on){ if(visible){ Home.render(); if(on) Home.poll(true); } });
       XB.onConfig(function(){ Home.render(); });
       Home.render();
     },
@@ -110,17 +112,23 @@
       if(timer){ clearInterval(timer); timer = null; }
     },
 
-    poll: function(){
-      function pull(force){
+    configReady: function(){
+      if(!visible || document.hidden) return;
+      Home.render();
+      if(XB.online && XB.provider.has("ai")) XB.provider.ensure("ai");
+    },
+
+    poll: function(retry){
+      function pull(forceProxy, forceAll){
         if(!visible || !XB.online || document.hidden) return;
-        if(XB.provider.has("download")) XB.provider.ensure("download");
-        if(XB.provider.has("proxy")) XB.provider.refresh("proxy", force);
-        if(!XB.configBusy && XB.provider.has("ai")) XB.provider.ensure("ai");
-        if(XB.provider.has("health")) XB.provider.ensure("health");
+        if(XB.provider.has("proxy")) XB.provider.refresh("proxy", forceProxy);
+        if(XB.provider.has("download")) XB.provider.refresh("download",forceAll);
+        if(!XB.configBusy && XB.provider.has("ai")) XB.provider.refresh("ai",forceAll);
       }
-      pull(true);                                   /* 进首页：梯子当前节点马上刷 */
+      // Full service checks belong to the status page, not every cold start.
+      pull(true,!!retry);
       if(timer) clearInterval(timer);
-      timer = setInterval(function(){ pull(false); }, 5000);
+      timer = setInterval(function(){ pull(false,false); }, 5000);
     },
 
     reloadCfg: function(){
@@ -188,10 +196,10 @@
 
       h += '<div class="hstats">'
          +   '<button class="hstat" onclick="XB.nav.goto(\'stat\')">'
-         +     '<span>代理流量</span><b>' + XB.esc(flow || "—") + '</b>'
-         +     '<i>' + XB.esc((node || "没读到")+(pr.status==="stale"?" · 上次":"")) + '</i></button>'
+         +     '<span>代理流量</span><b>' + XB.esc(flow || (pr.status==="loading" ? "读取中…" : "—")) + '</b>'
+         +     '<i>' + XB.esc((node || (pr.status==="loading" ? "正在连接" : "没读到"))+(pr.status==="stale"?" · 上次":"")) + '</i></button>'
          +   '<button class="hstat" onclick="XB.nav.goto(\'ai\')">'
-         +     '<span>AI 余额</span><b>' + XB.esc(aiTxt) + '</b>'
+         +     '<span>AI 余额</span><b>' + XB.esc(ai.status==="loading" && !ai.data ? "读取中…" : aiTxt) + '</b>'
          +     '<i>点开看明细</i></button>'
          + '</div>';
 

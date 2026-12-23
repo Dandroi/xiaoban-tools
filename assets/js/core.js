@@ -50,12 +50,16 @@ window.__info = function(id, value){
   var entry = _pending[id];
   if(entry && entry.kind === "info") entry.finish(typeof value === "string" ? value : "");
 };
-XB.sh = function(cmd, cb, write){
+XB.sh = function(cmd, cb, write, kind){
+  var summary=!write && kind==="summary";
   request("sh", function(id){
     if(write && Native.runWrite) Native.runWrite(cmd, id);
+    else if(summary && Native.query) Native.query(cmd,id);
     else Native.run(cmd, id);
-  }, cb || function(){}, cmd === "echo xb" ? 10000 : 160000);
+  }, cb || function(){}, !write && cmd==="echo xb" ? 10000 : summary ? 29000 : 160000);
 };
+// Short budget only for disposable page data. Scene writes and verification keep their own path.
+XB.query = function(cmd, cb){ XB.sh(cmd, cb, false, "summary"); };
 XB.info = function(kind, cb){
   if(typeof Native !== "undefined" && Native.requestInfo){
     request("info", function(id){ Native.requestInfo(kind,id); }, cb, 15000);
@@ -158,22 +162,30 @@ XB.setOn = function(online){
   XB.checked=true;
   var d = $("dot"), s = $("stateTxt");
   if(d) d.className = "dot " + (online ? "ok" : "bad");
-  if(s) s.textContent = online ? "已连接" : "服务没连上";
+  if(s) s.textContent = online ? "已连接" : "未连接 · 重试";
   if(!changed) return;
   XB.hooks.connect.forEach(function(fn){
     try{ fn(online); }catch(e){ if(window.console) console.warn("connect hook failed", e); }
   });
 };
 
-XB.check = function(){
+XB.check = function(manual){
   if(XB.checking || document.hidden) return;
   XB.checking=true;
-  var s = $("stateTxt"), d = $("dot");
-  if(s) s.textContent = "检查中";
-  if(d) d.className = "dot";
+  var wasOnline=XB.online, s=$("stateTxt"), d=$("dot");
+  if(manual || !XB.checked){
+    if(s) s.textContent="检查中";
+    if(d) d.className="dot";
+  }
   XB.sh("echo xb", function(r){
     XB.checking=false;
-    XB.setOn(r.code === 0 && (r.out || "").trim() === "xb");
+    XB.setOn(r.code===0 && (r.out || "").trim()==="xb");
+    if(!manual || document.hidden) return;
+    if(!XB.online){ XB.toast("本机命令未响应，请检查 Termux"); return; }
+    // Reconnecting already starts Home.poll() via onConnect.
+    if(wasOnline && XB.activeTab==="home" && window.Home) Home.poll(true);
+    if(XB.activeTab==="stat" && window.Stat) Stat.show();
+    XB.toast("命令服务已连接");
   });
 };
 
@@ -243,7 +255,7 @@ XB.loadConfig = function(cb){
     }
     XB.configBusy=false;
     XB.configSource=ok ? "已同步" : (_cfg ? "用上次配置" : "本机设置");
-    if(window.Home) Home.render();
+    if(window.Home) Home.configReady();
     if(cb) cb(ok);
   });
   return true;

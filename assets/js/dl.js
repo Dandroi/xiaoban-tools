@@ -84,9 +84,13 @@
       return {jsonrpc:'2.0', id:String(++_id), method:r.m, params:[TOKEN].concat(r.p || [])};
     });
     var cmd = 'echo ' + b64(JSON.stringify(body))
-            + ' | base64 -d | curl -s -m 8 -X POST -H "Content-Type: application/json"'
+            + ' | base64 -d | curl -fs -m 8 -X POST -H "Content-Type: application/json"'
             + ' --data-binary @- ' + RPC;
-    XB.sh(cmd, function(r){
+    var reading=reqs.every(function(req){
+      return ['aria2.getGlobalStat','aria2.tellActive','aria2.tellWaiting','aria2.tellStopped'].indexOf(req.m)>=0;
+    });
+    var send=reading && XB.query ? XB.query : XB.sh;
+    send(cmd, function(r){
       var out = (r.out || '').trim();
       if(r.code!==0 || !out) { cb(null, '下载服务未响应'); return; }
       var arr;
@@ -225,6 +229,11 @@
   };
 
   var Dl = window.Dl = {
+
+    // Reuse the download client's authenticated request and response validation.
+    probe: function(done){
+      rpc([{m:'aria2.getGlobalStat',p:[]}],function(rows,err){ done(!err && !!rows); });
+    },
 
     act: function(gid, kind){
       if(kind === 'remove' && !confirm('删掉这个任务？已下的进度也没了')) return;

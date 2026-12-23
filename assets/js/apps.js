@@ -95,7 +95,29 @@
     +   '<div class="hint">守护运行时检查 Termux 和 Termux:API，如有缺失则尝试补回。关闭后停止维护，保留现有系统设置。</div>'
     + '</div>';
 
+  var hintKey="xb_millet_hint_seen", hint=false;
+  function updateHint(){
+    try{ hint=!!(Native.suggestMillet && Native.suggestMillet() && !localStorage.getItem(hintKey)); }
+    catch(e){ hint=false; }
+  }
+  updateHint();
+
   var Apps = window.Apps = window.XB.apps = {
+    needsMilletChoice:function(){ return hint; },
+    chooseMillet:function(){
+      if(!hint) return;
+      updateHint();
+      try{
+        if(hint && confirm("升级后，守护只会检查命令服务。要同时维护小米的后台白名单吗？开启后约每 5 分钟核对 Termux 和 Termux:API。取消后可在「系统 → 应用」手动开启。")){
+          Native.setMillet(true);
+          XB.toast("已开启白名单维护，等待守护核对");
+        }
+        hint=false;
+        try{localStorage.setItem(hintKey,"1");}catch(e){}
+        if(window.Home) Home.render();
+      }catch(e){ XB.toast("请前往系统 → 应用检查守护设置"); }
+    },
+
 
     mount: function(root){
       root.innerHTML = HTML;
@@ -269,6 +291,7 @@
 
     /* ---------- 常驻守护 ---------- */
     initGuard: function(){
+      updateHint();
       var on = false;
       try{ on = Native.guardianOn(); }catch(e){}
       var sw = XB.$("gSw"), st = XB.$("gStat");

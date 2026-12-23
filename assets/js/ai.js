@@ -232,7 +232,7 @@
       jobs.forEach(function(s){s._st="loading";});
       AI.render();
       jobs.forEach(function(s){
-        XB.sh(cmdFor(s),function(r){
+        XB.query(cmdFor(s),function(r){
           if(round===balanceRound){
             var txt=String(r.out||"").trim(),j=null,bal=null;
             if(r.code===0 && txt){
@@ -326,7 +326,7 @@
   XB.onConfig(function(cfg){
     if(AI.mergeCfg(cfg.sites)){
       XB.store.set("ai",{status:"idle",updatedAt:0});
-      if(XB.online && !document.hidden && (XB.activeTab==="ai" || XB.activeTab==="home")) AI.refresh(false);
+      if(XB.online && !document.hidden && XB.activeTab==="ai") AI.refresh(false);
     }
   });
   /* 首页等页面可以从这里主动要余额（缓存 20 分钟） */
