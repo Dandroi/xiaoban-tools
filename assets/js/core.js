@@ -156,35 +156,51 @@ XB.onConfig = function(fn){
   if(XB._cfgFired) fn(XB.cfg());
 };
 
-XB.setOn = function(online){
+XB.setOn = function(online,reason){
+  var updated=XB.linkReason!==reason;
+  XB.linkReason=reason;
   var changed=!XB.checked || XB.online !== online;
   XB.online=online;
   XB.checked=true;
   var d = $("dot"), s = $("stateTxt");
   if(d) d.className = "dot " + (online ? "ok" : "bad");
-  if(s) s.textContent = online ? "已连接" : "未连接 · 重试";
-  if(!changed) return;
+  if(s) s.textContent = online ? "已连接" : reason==="reconnecting" ? "正在重连" : "未连接 · 重试";
+  if(!changed){
+    if(updated && XB.activeTab==="home" && window.Home) Home.render();
+    return;
+  }
   XB.hooks.connect.forEach(function(fn){
     try{ fn(online); }catch(e){ if(window.console) console.warn("connect hook failed", e); }
   });
 };
 
+var checkId=0;
+XB.cancelCheck=function(){
+  checkId++;
+  XB.checking=false;
+};
 XB.check = function(manual){
   if(XB.checking || document.hidden) return;
+  var id=++checkId;
   XB.checking=true;
+  XB.lastCheckAt=Date.now();
   var wasOnline=XB.online, s=$("stateTxt"), d=$("dot");
   if(manual || !XB.checked){
     if(s) s.textContent="检查中";
     if(d) d.className="dot";
   }
   XB.sh("echo xb", function(r){
+    if(id!==checkId) return;
     XB.checking=false;
-    XB.setOn(r.code===0 && (r.out || "").trim()==="xb");
-    if(!manual || document.hidden) return;
-    if(!XB.online){ XB.toast("本机命令未响应，请检查 Termux"); return; }
+    if(document.hidden) return;
+    var ok=r.code===0 && (r.out || "").trim()==="xb";
+    XB.setOn(ok,ok?"ready":r.err||"unavailable");
+    if(XB.link) XB.link.result();
+    if(!manual) return;
+    if(!XB.online){ XB.toast(XB.link ? XB.link.summary() : "本机命令未响应"); return; }
     // Reconnecting already starts Home.poll() via onConnect.
     if(wasOnline && XB.activeTab==="home" && window.Home) Home.poll(true);
-    if(XB.activeTab==="stat" && window.Stat) Stat.show();
+    if(wasOnline && XB.activeTab==="stat" && window.Stat) Stat.show();
     XB.toast("命令服务已连接");
   });
 };
@@ -254,9 +270,14 @@ XB.loadConfig = function(cb){
       try{ localStorage.setItem("xb_tools_cfg",raw); }catch(e){ XB.toast("本次配置已加载，未能缓存"); }
     }
     XB.configBusy=false;
+    XB.configFailed=!ok;
     XB.configSource=ok ? "已同步" : (_cfg ? "用上次配置" : "本机设置");
     if(window.Home) Home.configReady();
     if(cb) cb(ok);
+    if(XB.configRetry){
+      XB.configRetry=false;
+      if(!ok && XB.online && !document.hidden) XB.refreshConfig(0);
+    }
   });
   return true;
 };

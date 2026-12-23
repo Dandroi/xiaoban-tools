@@ -336,7 +336,7 @@
         + '</div>'
         + '<div id="dlList"><div class="dlempty">读取中…</div></div>'
         + '<div class="hint">文件先下到 Termux，下完跟小斑说一声，我搬到 Download。'
-        +   '服务没反应的话，打开一下 Termux 就回来了。</div>';
+        +   '如遇断联，可在「系统 → 状态」打开连接诊断。</div>';
 
       var inp = XB.$('dlUrl');
       inp.addEventListener('keydown', function(e){

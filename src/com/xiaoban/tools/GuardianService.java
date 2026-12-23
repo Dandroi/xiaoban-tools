@@ -71,6 +71,7 @@ public class GuardianService extends Service {
             if ("xiaomi".equalsIgnoreCase(Build.MANUFACTURER) && users != null && users.isSystemUser()) {
                 String old = Settings.System.getString(getContentResolver(), MILLET);
                 String next = GuardPolicy.normalize(old);
+                status = "名单缺失或格式未知，请检查 Termux 后台省电设置";
                 if (next != null) {
                     status = "名单正常";
                     if (!next.equals(old) && running && prefs.getBoolean("millet",false) && prefs.getBoolean("guardian",true)) {

@@ -54,7 +54,7 @@
     +   '<div class="svcgrid" id="svcGrid"></div>'
     +   '<div class="svcact">'
     +     '<button onclick="Stat.svc()">⟳ 重新检查</button>'
-    +     '<button onclick="Stat.openTermux()">打开 Termux</button>'
+    +     '<button onclick="XB.link.show()">连接诊断</button>'
     +   '</div>'
     + '</div>'
     + '<div class="card">'
@@ -72,15 +72,29 @@
 
     mount: function(root){
       root.innerHTML = HTML;
-      if(XB.net && XB.net.mount) XB.net.mount(XB.$("netSlot"));
-      // 进入页面时 show 会统一加载其余数据。
+      if(XB.net && XB.net.mount) XB.net.mount(XB.$("netSlot"), !XB.online);
+      XB.onConnect(function(){
+        if(XB.activeTab==="stat" && !document.hidden) Stat.live();
+      });
     },
     show: function(){
-      if(Stat.shown && XB.net && XB.net.refresh) XB.net.refresh();
+      if(XB.online && Stat.shown && XB.net && XB.net.refresh) XB.net.refresh();
       Stat.shown = true;
+      Stat.live();
+      Stat.week();
+    },
+
+    live: function(){
+      if(!XB.online){
+        statsId++;
+        svcId++;
+        ["sMem","sTemp","sBat","sProc"].forEach(function(id){ XB.$(id).textContent="—"; });
+        XB.$("svcTip").textContent=XB.checked ? "未连接" : "检查中…";
+        XB.$("svcGrid").textContent="可在连接诊断中直接检查本机服务";
+        return;
+      }
       Stat.load();
       Stat.svc();
-      Stat.week();
     },
 
     load: function(){
@@ -108,6 +122,7 @@
 
     /* ---------- 服务体检：每条本地服务探一下端口 ---------- */
     svc: function(){
+      if(!XB.online){ XB.check(true); return; }
       var tip = XB.$("svcTip");
       if(tip) tip.textContent = "检查中…";
       var request=++svcId;
@@ -140,7 +155,7 @@
 
     /* ---------- 今天点开几次：只算今天的，隔 3 分钟以上算新的一次 ---------- */
     usage: function(){
-      if(!XB.online){ XB.toast("服务没连上，先打开 Termux"); return; }
+      if(!XB.online){ XB.toast("服务没连上，请查看连接诊断"); return; }
       var tip = XB.$("usageTip");
       if(tip) tip.textContent = "读取中…";
       var n = new Date(), d = n.getFullYear() + "-" + ("0" + (n.getMonth() + 1)).slice(-2) + "-" + ("0" + n.getDate()).slice(-2);

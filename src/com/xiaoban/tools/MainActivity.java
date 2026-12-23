@@ -59,15 +59,20 @@ public class MainActivity extends Activity {
     private final CommandScheduler commands = new CommandScheduler();
     private final ExecutorService info = CommandScheduler.workers(2, 8);
     private final ExecutorService timePool = CommandScheduler.workers(1, 4);
-    private static final CommandScheduler.Probe PROBE = new CommandScheduler.Probe(() -> {
-        JSONObject reply = new JSONObject(LocalHttp.post(TOKEN, "echo xb", Kind.PROBE));
-        return Integer.valueOf(0).equals(reply.opt("code")) && "xb".equals(reply.optString("out").trim());
-    });
-    static boolean commandReady() { return PROBE.check(); }
+    private TermuxReconnect reconnect;
+    private boolean returning;
+    private static final CommandScheduler.Probe PROBE = new CommandScheduler.Probe(() -> LocalHttp.probe(TOKEN));
+    static boolean commandReady() {
+        if (PROBE.check() != CommandScheduler.Status.READY) return false;
+        TermuxReconnect.observedReady();
+        return true;
+    }
 
     @Override
     protected void onCreate(Bundle b) {
         super.onCreate(b);
+        reconnect = new TermuxReconnect(this, getSharedPreferences(PREFS, 0),
+                () -> notifyLink("settingsChanged"));
         snapshots = new SceneFile(getFilesDir());
         wv = new WebView(this);
         wv.setBackgroundColor(Color.parseColor("#0a0c12"));
@@ -128,6 +133,38 @@ public class MainActivity extends Activity {
         if (TimeService.isEnabled(this)) TimeService.start(this);
     }
 
+    private void notifyLink(String event) {
+        if (closed || wv == null || !ENTRY.equals(wv.getUrl())) return;
+        wv.evaluateJavascript("window.XB && XB.link && XB.link." + event + "()", null);
+    }
+
+    @Override protected void onResume() {
+        super.onResume();
+        if (returning) PROBE.invalidate();
+        reconnect.resume(true);
+    }
+
+    @Override protected void onPause() {
+        reconnect.resume(false);
+        returning = true;
+        super.onPause();
+    }
+
+    @Override public void onWindowFocusChanged(boolean focus) {
+        super.onWindowFocusChanged(focus);
+        if (reconnect == null) return;
+        reconnect.focus(focus);
+        if (focus && returning) {
+            returning = false;
+            notifyLink("returned");
+        }
+    }
+
+    @Override public void onRequestPermissionsResult(int code, String[] names, int[] results) {
+        super.onRequestPermissionsResult(code, names, results);
+        if (!closed && code == TermuxReconnect.REQUEST) reconnect.permissionResult(names, results);
+    }
+
     private void answer(JsResult result, boolean accepted) {
         if (decision != result || result == null) return;
         decision = null;
@@ -150,6 +187,12 @@ public class MainActivity extends Activity {
     }
 
     public class Bridge {
+        @JavascriptInterface public String reconnectState() { return reconnect.state(); }
+        @JavascriptInterface public void configureReconnect() { runOnUiThread(reconnect::configure); }
+        @JavascriptInterface public void openAppDetails(boolean self) {
+            runOnUiThread(() -> reconnect.details(self));
+        }
+
         @JavascriptInterface public void requestInfo(String kind, String id) {
             if (closed) return;
             try {
@@ -158,6 +201,7 @@ public class MainActivity extends Activity {
                     String output;
                     try {
                         if ("config".equals(kind)) output = LocalHttp.config(TOKEN);
+                        else if ("peers".equals(kind)) output = LocalHttp.peers();
                         else if ("usageWeek".equals(kind)) output = usageWeek();
                         else if ("apps".equals(kind)) output = apps();
                         else output = "";
@@ -380,6 +424,7 @@ public class MainActivity extends Activity {
 
     private void submit(String cmd, String id, Kind kind) {
         if (closed) return;
+        int session = reconnect.session();
         boolean write = kind == Kind.WRITE;
         if (cmd == null || cmd.isEmpty() || cmd.length() > 262144 || (write && !WRITES.submitted(owner))) {
             respond("__sh", id, "{\"code\":-1,\"out\":\"\",\"err\":\"rejected\"}");
@@ -397,8 +442,10 @@ public class MainActivity extends Activity {
                 try {
                     if (closed) return;
                     if (kind == Kind.PROBE) {
-                        result = commandReady() ? "{\"code\":0,\"out\":\"xb\"}" :
-                                "{\"code\":-1,\"out\":\"\",\"err\":\"unavailable\"}";
+                        CommandScheduler.Status status = PROBE.check();
+                        String reason = reconnect.after(status, session, WRITES);
+                        result = status == CommandScheduler.Status.READY ? "{\"code\":0,\"out\":\"xb\"}" :
+                                new JSONObject().put("code", -1).put("out", "").put("err", reason).toString();
                     } else {
                         String request = write ? "[ \"$(am get-current-user)\" = 0 ] || exit 125\n" + cmd : cmd;
                         result = LocalHttp.post(TOKEN, request, kind);
@@ -426,6 +473,7 @@ public class MainActivity extends Activity {
 
     @Override protected void onDestroy() {
         synchronized (WRITES) { closed = true; WRITES.end(owner); }
+        reconnect.destroy();
         AlertDialog pending = question;
         answer(decision, false);
         if (pending != null) pending.dismiss();

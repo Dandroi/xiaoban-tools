@@ -40,8 +40,9 @@
               act:"Apps.chooseMillet()",btn:"选择"});
     }
     if(!XB.online){
-      a.unshift({ lv:"high", text:"命令服务没连上", sub:"打开 Termux 后点右上角重试",
-               act:"Stat.openTermux()", btn:"打开 Termux" });
+      var waking=XB.linkReason==="reconnecting";
+      a.unshift({ lv:waking?"info":"high", text:waking?"正在重连":"命令服务没连上",
+               sub:XB.link ? XB.link.summary() : "点右上角重试", act:"XB.link.show()", btn:"连接诊断" });
       return a;
     }
     var dl = XB.store.get("download");

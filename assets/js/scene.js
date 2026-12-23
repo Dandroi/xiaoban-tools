@@ -34,7 +34,7 @@
     +     '<button class="qbtn" onclick="Scene.quick(\'anim\')"><b>⚡</b>动画开关</button>'
     +     '<button class="qbtn" onclick="Scene.quick(\'bright\')"><b>☀</b>亮度</button>'
     +   '</div>'
-    +   '<div class="hint">单跑一条命令，不叠场景。都靠 Termux 里的服务执行，服务断了打开一下 Termux 就回来了。</div>'
+    +   '<div class="hint">单跑一条命令，不叠场景。通过 Termux 执行。断联时可在「系统 → 状态」打开连接诊断。</div>'
     + '</div>'
 
     + '<div class="card" id="btnCard" style="display:none">'
@@ -131,7 +131,7 @@
     /* ---------- 场景 ---------- */
     run: function(kind){
       if(kind === "restore") return Scene.restore();
-      if(!XB.online){ XB.toast("服务没连上，先打开 Termux"); return; }
+      if(!XB.online){ if(XB.link) XB.link.show(); else XB.toast("服务没连上"); return; }
       if(BUSY || quickBusy) return;
       if(!XB.sceneEngine){ XB.toast("场景引擎没加载"); return; }
 
@@ -160,7 +160,7 @@
 
     /* 退出场景：按快照还原到进场景前的状态 */
     restore: function(){
-      if(!XB.online){ XB.toast("服务没连上，先打开 Termux"); return; }
+      if(!XB.online){ if(XB.link) XB.link.show(); else XB.toast("服务没连上"); return; }
       if(BUSY || quickBusy) return;
       if(!XB.sceneEngine){ XB.toast("场景引擎没加载"); return; }
 
@@ -183,7 +183,7 @@
 
     /* 把设备重置成固定预设（老版「全部恢复」的行为），和退出场景两回事，要确认 */
     resetPreset: function(){
-      if(!XB.online){ XB.toast("服务没连上，先打开 Termux"); return; }
+      if(!XB.online){ if(XB.link) XB.link.show(); else XB.toast("服务没连上"); return; }
       if(BUSY || quickBusy) return;
       if(XB.sceneEngine && XB.sceneEngine.isBusy()){ XB.toast("场景操作执行中，稍等"); return; }
       if(XB.configBusy){ XB.toast(REASON.config_loading); return; }
@@ -228,7 +228,7 @@
 
     /* ---------- 快捷动作 ---------- */
     quick: function(kind){
-      if(!XB.online){ XB.toast("服务没连上，先打开 Termux"); return; }
+      if(!XB.online){ if(XB.link) XB.link.show(); else XB.toast("服务没连上"); return; }
       if(XB.sceneEngine && XB.sceneEngine.isBusy()){ XB.toast("场景操作执行中，稍等"); return; }
       if(BUSY || quickBusy) return;
       if(!XB.beginAction()) return;

@@ -13,6 +13,8 @@ final class DeviceGate {
         return true;
     }
 
+    synchronized boolean busy() { return owner != null; }
+
     synchronized boolean owns(Object page) {
         return owner != null && owner == page && !closing;
     }

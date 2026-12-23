@@ -1,5 +1,5 @@
 /**
- * 小斑工具 v1.2.1 离线回归。Node 18+，无第三方依赖。
+ * 小斑工具 v1.3.2 离线回归。Node 18+，无第三方依赖。
  * node test/integration.cjs .
  * 不传路径时使用本仓库。仅在可信源码上运行。
  * 读取 assets 里的原始 JS。用内存代替 DOM、设备、计时器与 Native。
@@ -88,7 +88,7 @@ function app(cfg=sample(),options={}){
     usageWeek(){count('weekly');return JSON.stringify({days:[{d:'12-23',t:3000000,top:[['演示甲',2400000],['演示乙',600000]]}]});},
     run(cmd,id){
       let r;
-      if(cmd==='echo xb'){count('ping');r=state.offline?failure('unavailable'):success('xb');}
+      if(cmd==='echo xb'){count('ping');r=state.offline?failure(state.reason||'unavailable'):success('xb');}
       else if(cmd.includes('base64 -d')){
         count('download');
         const rows=[{numActive:'0',numWaiting:'0',numStopped:'0',downloadSpeed:'0'},[],[],[]];
@@ -495,6 +495,85 @@ group('K  时光机在命令服务离线时可独立打开',()=>{
   check('K3 连接恢复不刷新或改写本地历史',ops.join('/')==='state/day'&&c.XB.online);
   c.__xbBack();
   check('K4 返回系统页仍有入口',c.XB.nav.current()==='system'&&a.get('pg-system').innerHTML.includes('使用时光机'));
+});
+group('L  前后台断联与连接诊断',()=>{
+  const visible=(a,on)=>{
+    a.ctx.document.hidden=!on;
+    a.events.visibilitychange.forEach(fn=>fn());
+  };
+  const timers=(a,ms)=>[...a.timers.entries()].filter(([,t])=>t.ms===ms);
+  function fire(a,ms){
+    const match=timers(a,ms)[0];
+    if(!match) return false;
+    a.timers.delete(match[0]);match[1].fn();a.flush();return true;
+  }
+  const a=app(), X=a.ctx.XB;
+  let writes=0, opens=0;
+  a.ctx.Native.runWrite=()=>writes++;
+  a.ctx.Native.openApp=()=>opens++;
+  visible(a,false);
+  a.state.offline=true;a.state.reason='timeout';
+  visible(a,true);
+  check('L1 回前台先核实，不沿用旧的在线状态或请求摘要',!X.online&&X.checking&&a.calls.query===2);
+  a.flush();
+  check('L2 热启动失败也有一次快速补查',timers(a,3000).length===1&&a.get('homeBody').innerHTML.includes('HTTP 检查都超时'));
+  check('L3 持续失败时不循环补查',fire(a,3000)&&!X.online&&!timers(a,3000).length);
+  const before=a.calls.ping;
+  visible(a,false);visible(a,true);a.flush();X.link.returned();
+  check('L4 每轮切回重新获得补查，原生回调不重复发送',a.calls.ping===before+1&&timers(a,3000).length===1);
+  a.state.reason='reconnecting';fire(a,3000);
+  check('L5 已请求唤醒仍保持离线，仅等待复核',!X.online&&a.get('stateTxt').textContent==='正在重连'&&timers(a,1500).length===1);
+  a.state.offline=false;
+  check('L6 复核通过只刷新一次，未发送任何写入或打开终端',fire(a,1500)&&X.online&&a.calls.proxy===2&&a.calls.download===2&&!writes&&!opens);
+  X.link.show();
+  check('L7 自动恢复后能查看上一次异常，默认关闭唤醒',a.get('linkBox').innerHTML.includes('上次断联')&&a.get('linkBox').innerHTML.includes('命令恢复')&&a.get('linkBox').innerHTML.includes('已关闭'));
+  for(let i=0;i<10;i++){
+    visible(a,false);a.state.offline=true;visible(a,true);a.flush();
+    a.state.offline=false;
+    if(!fire(a,1500)||!X.online) throw Error('未恢复');
+  }
+  check('L8 连续十次切换和复核均无重复操作、计时器累积或前台跳转',
+    !writes&&!opens&&timers(a,20000).length===1&&!timers(a,1500).length&&a.calls.proxy===12);
+  const b=app(sample(),{offline:true,reason:'reconnecting'});
+  visible(b,false);
+  check('L9 已发唤醒后退到后台也取消复核',!timers(b,1500).length);
+  const c=app(), ids=[], orig=c.ctx.Native.run;
+  c.ctx.Native.run=(cmd,id)=>cmd==='echo xb'?ids.push(id):orig(cmd,id);
+  c.ctx.XB.check();visible(c,false);visible(c,true);
+  c.ctx.__sh(ids[1],JSON.stringify(failure('auth')));
+  c.ctx.__sh(ids[0],JSON.stringify(success('xb')));
+  check('L10 之前的成功晚到不能覆盖新会话的认证失败或触发唤醒',ids.length===2&&!c.ctx.XB.online&&
+    c.get('homeBody').innerHTML.includes('拒绝授权')&&!timers(c,3000).length&&!timers(c,1500).length);
+  const d=app(sample(),{offline:true,reason:'refused'}),D=d.ctx.XB;
+  let detail=null,info=0,enabled=0;
+  d.ctx.Native.openAppDetails=self=>detail=self;
+  d.ctx.Native.configureReconnect=()=>enabled++;
+  d.ctx.Native.reconnectState=()=>'revoked';
+  d.ctx.Native.requestInfo=(kind,id)=>{
+    if(kind==='peers'){info++;d.ctx.__info(id,JSON.stringify({agent:'200',images:'timeout'}));}
+    else d.ctx.__info(id,'');
+  };
+  D.link.show();D.link.compare();D.link.details(false);
+  const content=()=>d.get('linkBox').innerHTML;
+  check('L11 未监听时能看对照、打开后台设置，权限状态可见且不会申请权限',content().includes('是否启动')&&
+      content().includes('7912 HTTP 200')&&content().includes('8420 超时')&&content().includes('缺少权限')&&
+      info===1&&!d.calls.query&&d.calls.ping===1&&!D.online&&detail===false&&!enabled);
+  D.link.configure();D.link.details(true);
+  check('L12 只有点击设置才请求原生对话，权限页可独立打开',enabled===1&&detail===true);
+  D.closeSheet();d.goto('stat');
+  check('L13 离线打开体检页不会通过失联的命令服务查询其他端口',!d.calls.query&&d.get('svcGrid').textContent.includes('连接诊断'));
+  d.state.offline=false;D.check(true);d.flush();
+  check('L14 恢复后状态页补读一次，体检和代理都能恢复',D.online&&d.calls.service===1&&d.calls.proxy===1);
+  const e=app(sample(),{offline:true,reason:'command'}),E=e.ctx.XB;
+  E.link.show();e.state.reason='unconfirmed';fire(e,3000);
+  check('L15 持续离线时更新失败原因，不重复唤醒',e.get('linkBox').innerHTML.includes('仍超时')&&
+      e.get('homeBody').innerHTML.includes('仍超时')&&!timers(e,1500).length&&!timers(e,3000).length);
+  const f=app(null,{offline:true,reason:'timeout'});
+  f.state.cfg=sample();f.state.offline=false;fire(f,3000);
+  check('L16 首次配置未取到时，重连会补取',f.ctx.XB.cfg().buttons?.length===1);
+  const g=app(sample(),{offline:true,reason:'timeout'});
+  g.state.offline=false;g.ctx.XB.lastCheckAt=0;g.ctx.XB.link.returned();g.flush();
+  check('L17 未触发 visibilitychange 时仍能由原生回前台通知恢复',g.ctx.XB.online&&!timers(g,3000).length);
 });
 console.log('\n合计 '+(good+bad)+' 项，通过 '+good+'，未通过 '+bad+'，执行异常 '+errors);
 process.exitCode=errors?2:bad?1:0;

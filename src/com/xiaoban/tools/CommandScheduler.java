@@ -65,24 +65,28 @@ final class CommandScheduler {
         writes.shutdown();
     }
 
+    enum Status { READY, AUTH, REFUSED, TIMEOUT, COMMAND, UNAVAILABLE }
+
     /** Only called from background threads. A foreground check and the service share one probe. */
     static final class Probe {
-        private final Callable<Boolean> fetch;
+        private final Callable<Status> fetch;
         private long finishedAt;
-        private boolean checked, ready;
+        private Status result;
+        private volatile boolean stale;
 
-        Probe(Callable<Boolean> fetch) { this.fetch = fetch; }
+        Probe(Callable<Status> fetch) { this.fetch = fetch; }
 
-        synchronized boolean check() {
-            if (checked && System.nanoTime() - finishedAt < TimeUnit.SECONDS.toNanos(1)) return ready;
-            try {
-                ready = Boolean.TRUE.equals(fetch.call());
-            } catch (Exception unavailable) {
-                ready = false;
-            }
-            checked = true;
+        // The UI must not block behind the guard's HTTP request when returning from another app.
+        void invalidate() { stale = true; }
+
+        synchronized Status check() {
+            if (!stale && result != null && System.nanoTime() - finishedAt < TimeUnit.SECONDS.toNanos(1)) return result;
+            try { result = fetch.call(); }
+            catch (Exception unavailable) { result = null; }
+            if (result == null) result = Status.UNAVAILABLE;
             finishedAt = System.nanoTime();
-            return ready;
+            stale = false;
+            return result;
         }
     }
 }

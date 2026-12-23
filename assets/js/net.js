@@ -269,14 +269,18 @@
 
   /* ---------------- 对外 ---------------- */
   XB.net = {
-    mount: function(root){
+    mount: function(root, defer){
       if(!root) return;
       root.innerHTML =
         '<div class="card" id="netCard">'
         + '<div class="chead"><h3>梯子</h3><span id="netTip">读 Clash…</span></div>'
         + '<div id="netBody"><div class="nempty">读着呢…</div></div>'
         + '</div>';
-      read();
+      if(!defer) read();
+      else {
+        XB.$("netTip").textContent="等待连接";
+        XB.$("netBody").textContent="命令服务连接后会自动检查";
+      }
     },
     refresh: function(){ read(); },
     check: check,
@@ -348,6 +352,6 @@
   });
 
   /* 连上服务之后补读一次（第一次可能 Termux 还没起来） */
-  XB.onConnect(function(on){ if(on && !S.ok && XB.activeTab==="stat") read(); });
+  XB.onConnect(function(on){ if(on && XB.activeTab==="stat" && !document.hidden) read(); });
 
 })();

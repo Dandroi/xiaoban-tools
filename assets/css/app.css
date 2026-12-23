@@ -411,3 +411,14 @@ body::before{content:"";position:fixed;top:-190px;left:50%;transform:translateX(
 .tmetx b{display:block;font-size:14px;font-weight:500}
 .tmetx i{display:block;font-style:normal;font-size:10.5px;color:var(--dim);margin-top:3px}
 .tmechev{color:var(--dim);font-size:18px;line-height:1}
+
+/* 离线诊断与手动恢复 */
+#linkBox{overflow-y:auto;overscroll-behavior:contain;padding:2px 0 3px}
+#linkBox .chead{align-items:center}
+#linkBox .chead h2{margin:0}
+#linkBox .chead button{background:none;color:var(--warm2);border:0;padding:10px;font:inherit;font-size:14px}
+#linkBox section{background:var(--card);border:1px solid var(--line);border-radius:18px;padding:14px;margin-top:10px}
+#linkBox b{font-size:14px;font-weight:500;line-height:1.55}
+#linkBox p{font-size:12px;color:var(--dim2);line-height:1.65;margin:7px 0 0}
+#linkBox .svcact button{min-height:44px;font-size:13px}
+#linkBox .svcact button:first-child{color:var(--warm2);background:rgba(240,145,79,.1)}

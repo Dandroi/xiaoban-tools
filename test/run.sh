@@ -9,7 +9,7 @@ awk '/^  (✓|ok )/ {n++} END {print "模块检查通过",n+0}' "$classes/module
 node test/integration.cjs .
 compiler=(javac)
 if ! command -v javac >/dev/null; then compiler=(java -m jdk.compiler/com.sun.tools.javac.Main); fi
-"${compiler[@]}" -encoding UTF-8 -d "$classes" src/com/xiaoban/tools/{DeviceGate,GuardPolicy,CommandScheduler}.java test/java/{RuntimeTest,SchedulerTest}.java
+"${compiler[@]}" -encoding UTF-8 -d "$classes" src/com/xiaoban/tools/{DeviceGate,GuardPolicy,CommandScheduler,ReconnectPolicy}.java test/java/{RuntimeTest,SchedulerTest}.java
 java -cp "$classes" com.xiaoban.tools.RuntimeTest
 java -cp "$classes" com.xiaoban.tools.SchedulerTest
 "${compiler[@]}" -encoding UTF-8 -d "$classes" src/com/xiaoban/tools/{TimeEvent,TimeSessions}.java test/java/TimeTest.java
