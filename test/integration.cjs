@@ -1,5 +1,5 @@
 /**
- * 小斑工具 v1.2 离线回归。Node 18+，无第三方依赖。
+ * 小斑工具 v1.2.1 离线回归。Node 18+，无第三方依赖。
  * node test/integration.cjs .
  * 不传路径时使用本仓库。仅在可信源码上运行。
  * 读取 assets 里的原始 JS。用内存代替 DOM、设备、计时器与 Native。
@@ -69,27 +69,44 @@ const failure=err=>({code:1,out:'',err});
 const sample=()=>({version:3,buttons:[{title:'本地演示',icon:'〇',cmd:'mock-only'}],
   frozen:[{pkg:'org.demo.one',label:'指定的唯一应用',on:true}],
   sites:[{sid:'review',name:'测试站点',kind:'none',site:'https://example.org/'}]});
-function app(cfg=sample()){
-  const calls={},queue=[],state={cfg,opened:0,reads:[],stored:0,downloadError:false};
+function app(cfg=sample(),options={}){
+  const calls={},queue=[],state={cfg,opened:0,reads:[],stored:0,downloadError:false,
+    held:[],milletWrites:[],...options};
   function count(k){calls[k]=(calls[k]||0)+1;}
   const s=sandbox({
     fetchConfig(){return JSON.stringify(state.cfg);},
+    suggestMillet(){return !!state.newMilletChoice;},
+    setMillet(v){state.milletWrites.push(v);state.newMilletChoice=false;},
+    query(cmd,id){
+      count('query');
+      if(state.holdQueries){state.held.push(id);return;}
+      s.ctx.Native.run(cmd,id);
+    },
     loadSceneSnapshot(){return JSON.stringify({state:'none'});},
     saveSceneSnapshot(){state.stored++;return 'err:offline';},
     openUrl(){state.opened++;},openApp(){},apps(){return '[]';},guardianOn(){return true;},
     usageWeek(){count('weekly');return JSON.stringify({days:[{d:'12-23',t:3000000,top:[['演示甲',2400000],['演示乙',600000]]}]});},
     run(cmd,id){
       let r;
-      if(cmd==='echo xb'){count('ping');r=success('xb');}
+      if(cmd==='echo xb'){count('ping');r=state.offline?failure('unavailable'):success('xb');}
       else if(cmd.includes('base64 -d')){
         count('download');
         const rows=[{numActive:'0',numWaiting:'0',numStopped:'0',downloadSpeed:'0'},[],[],[]];
         const body=JSON.parse(Buffer.from(cmd.split(' ')[1],'base64').toString());
+        if(body[0].method==='aria2.addUri'){count('add');rows[0]='testgid';}
         const mapped=body.map((req,i)=>state.downloadError?{id:req.id,error:{code:1,message:'offline'}}:{id:req.id,result:rows[i]});
-        if(state.malformedTasks) mapped[1].result=state.malformedTasks;
+        if(body.length===1 && body[0].method==='aria2.getGlobalStat'){
+          count('ariaProbe');
+          if(state.invalidAria) mapped[0].result={};
+          if(state.wrongId) mapped[0].id='unknown';
+        }
+        if(state.malformedTasks && mapped.length>1) mapped[1].result=state.malformedTasks;
         if(state.downloadReorder){mapped[0].result.numActive='2';mapped.reverse();}
         r=success(JSON.stringify(mapped));
-      }else if(cmd.startsWith('for p in')){count('service');r=success([9999,7913,8420,8894,6800,9090].map(p=>p+' 200').join('\n'));}
+      }else if(cmd.startsWith('for p in')){
+        count('service');state.svcCmd=cmd;
+        r=success(state.svc||[7912,7913,8420,8894,9090].map(p=>p+' 200').join('\n'));
+      }
       else if(cmd.includes('/providers/proxies')){count('proxy');r=success('##\n##\n');}
       else if(cmd.startsWith('grep MemAvailable')){count('metrics');r=success('4194304\n41000\nlevel: 80\n99');}
       else if(cmd.includes('window_animation=')){count('readDevice');r=success(deviceOut);}
@@ -395,6 +412,89 @@ group('H  中断恢复、配置晚到与本机保存失败',()=>{
   check('H11 渠道保存失败保留输入',open()&&a.get('cName').value==='测试保留输入'&&a.get('toast').textContent.includes('保存失败'));
   c.XB.closeSheet();a.goto('stat');c.XB.net.edit(-1);a.get('nfName').value='测试保留输入';c.XB.net.save(-1);
   check('H12 台账保存失败保留输入',open()&&a.get('nfName').value==='测试保留输入'&&a.get('toast').textContent.includes('保存失败'));
+});
+group('I  首页冷启动、超时与体检',()=>{
+  const a=app(sample(),{holdQueries:true}),c=a.ctx,X=c.XB;
+  check('I1 首页只发代理和下载摘要，不轮询服务列表',a.calls.query===2&&!a.calls.service&&X.online);
+  X.check();X.check();a.flush();
+  check('I2 摘要无响应，新的心跳仍可送达，重复点检查只探一次',a.calls.ping===2&&X.online&&!X.checking);
+  const late=a.state.held.slice();
+  const slow=[...a.timers.values()].filter(t=>t.ms===29000);
+  slow.forEach(t=>t.fn());
+  check('I3 摘要超时能结束加载，连接状态独立',slow.length===2&&X.store.get('download').status==='error'&&X.online);
+  a.state.holdQueries=false; X.check(true);a.flush();
+  const current=X.store.get('download');
+  check('I4 点顶部重试能跳过失败退避并刷新数据',current.status==='ok'&&a.calls.download===1&&a.calls.ping===3);
+  late.forEach(id=>c.__sh(id,JSON.stringify(failure('late'))));
+  check('I5 旧查询迟到不覆盖重试结果',X.store.get('download').status==='ok'&&X.store.get('download').updatedAt===current.updatedAt);
+  a.state.svc='7912 200\n7913 000\n8420 200\n8894 200\n9090 200';a.goto('stat');
+  let h=X.store.get('health').data;
+  check('I6 6800 通过真正的统计 RPC 确认，未对其发 GET',a.calls.ariaProbe===1&&!a.state.svcCmd.includes('6800')&&!a.state.svcCmd.includes('/jsonrpc')&&h.up[6800]&&h.okN===6);
+  check('I7 7913 关闭时只在状态页显示未连接',!h.up[7913]&&a.get('svcGrid').innerHTML.includes('7913 未连接'));
+  a.goto('home');
+  check('I8 可选服务关闭不占首页提醒',!a.get('homeBody').innerHTML.includes('未确认')&&a.get('homeBody').innerHTML.includes('没有要处理的事'));
+  a.state.downloadError=true;a.goto('stat');
+  check('I9 RPC 错误不算正常，其他服务仍可显示',X.store.get('health').data.okN===5&&a.get('svcGrid').innerHTML.includes('6800 RPC 未确认'));
+  a.state.downloadError=false;a.state.invalidAria=true;c.Stat.svc();a.flush();
+  check('I10 空统计对象不可当下载正常',!X.store.get('health').data.up[6800]);
+  a.state.invalidAria=false;a.state.wrongId=true;a.state.svc='7912 200\n7913 404\n8420 200\n8894 200\n9090 401';
+  c.Stat.svc();a.flush();h=X.store.get('health').data;
+  check('I11 RPC 标识不匹配及其他端口 4xx 均不报正常',!h.up[6800]&&!h.up[7913]&&!h.up[9090]&&a.get('svcGrid').innerHTML.includes('可达 401'));
+  const b=app(sample(),{offline:true});
+  check('I12 首次探测失败不启动摘要洪峰，可点击重试',!b.ctx.XB.online&&!b.calls.query&&b.get('stateTxt').textContent.includes('重试'));
+  b.state.offline=false;b.ctx.XB.check(true);b.flush();
+  check('I13 重连只触发一次数据刷新',b.ctx.XB.online&&b.calls.proxy===1&&b.calls.download===1);
+  const d=app();let ids=[];d.ctx.Native.runWrite=(cmd,id)=>ids.push(id);
+  d.ctx.XB.sh('echo xb',()=>{},true);
+  check('I14 手动动作即便内容与心跳相同也保留写入超时',ids.length===1&&[...d.timers.values()].some(t=>t.ms===160000));
+  const q=d.calls.query;d.goto('dl');const beforeAdd=d.calls.query;
+  d.get('dlUrl').value='https://example.org/test';d.ctx.Dl.add();d.flush();
+  check('I15 添加操作走普通通道，添加后只刷新一次',beforeAdd===q+1&&d.calls.add===1&&d.calls.query===beforeAdd+1&&d.get('dlUrl').value==='');
+  const slowBoot=app(sample(),{offline:true});
+  const retry=[...slowBoot.timers.entries()].find(([,t])=>t.ms===3000);
+  slowBoot.state.offline=false;
+  if(retry){slowBoot.timers.delete(retry[0]);retry[1].fn();slowBoot.flush();}
+  check('I16 首次探测未响应，3 秒后只重试连接，成功后自动加载摘要',slowBoot.calls.ping===2&&slowBoot.ctx.XB.online&&slowBoot.calls.proxy===1&&!slowBoot.calls.other);
+  check('I17 手动恢复后取消预定重试',![...b.timers.values()].some(t=>t.ms===3000));
+  const away=app(sample(),{offline:true});
+  away.ctx.document.hidden=true;away.events.visibilitychange.forEach(fn=>fn());
+  check('I18 退到后台取消重试，不请求其他服务',![...away.timers.values()].some(t=>t.ms===3000)&&!away.calls.query);
+});
+group('J  白名单选择和命令确认',()=>{
+  const a=app(sample(),{newMilletChoice:true});
+  const shown=()=>a.get('homeBody').innerHTML.includes('需要维护小米后台白名单吗');
+  check('J1 符合升级条件只显示提示，不自动启用',shown()&&!a.state.milletWrites.length);
+  a.ctx.confirm=()=>false;a.ctx.Apps.chooseMillet();
+  check('J2 取消不写系统开关且提示消失',!shown()&&!a.state.milletWrites.length&&a.data.xb_millet_hint_seen==='1');
+  a.goto('apps');a.goto('home');
+  check('J3 途经应用页后不再重复提醒',!shown());
+  const b=app(sample(),{newMilletChoice:true});b.ctx.Apps.chooseMillet();
+  check('J4 只有确认后才开启',b.state.milletWrites.length===1&&b.state.milletWrites[0]===true);
+  const c=app();let asks=0,writes=0;
+  c.ctx.confirm=msg=>{if(msg.includes('mock-only')) asks++;return true;};
+  c.ctx.Native.runWrite=(cmd,id)=>{if(cmd==='mock-only')writes++;c.ctx.__sh(id,JSON.stringify(success('')));};
+  c.ctx.XB.actions.execute(0);c.ctx.XB.actions.execute(0);
+  check('J5 旧版自定义命令每次都先展示并要求确认',asks===2&&writes===2&&!c.ctx.XB.writer.busy());
+  c.ctx.confirm=()=>false;c.ctx.XB.actions.execute(0);
+  check('J6 取消后不执行命令',writes===2&&!c.ctx.XB.writer.busy());
+});
+group('K  时光机在命令服务离线时可独立打开',()=>{
+  const a=app(sample(),{offline:true}),c=a.ctx;
+  const ops=[];
+  c.Native.timeRequest=(op,arg,id)=>{
+    ops.push(op);
+    const payload=op==='state'?{enabled:false,permission:true,excluded:[]}:
+      {date:arg,dayStart:1000000,dayEnd:87400000,overview:{effectiveMs:5400000,unlockCount:2,switchCount:4,appCount:1},
+       timeline:[],ranking:[],hours:Array(24).fill(0),completeness:{level:'full',ratio:1}};
+    c.__tr(id,JSON.stringify(payload));
+  };
+  check('K1 首页保留时光机入口',a.get('homeBody').innerHTML.includes('使用时光机'));
+  a.goto('time');
+  check('K2 离线仍可通过本地桥读取，记录开关保持关闭',ops.join('/')==='state/day'&&a.get('tmRoot').innerHTML.includes('1小时30分')&&a.get('tmRoot').innerHTML.includes('已关闭'));
+  a.state.offline=false;c.XB.check(true);a.flush();
+  check('K3 连接恢复不刷新或改写本地历史',ops.join('/')==='state/day'&&c.XB.online);
+  c.__xbBack();
+  check('K4 返回系统页仍有入口',c.XB.nav.current()==='system'&&a.get('pg-system').innerHTML.includes('使用时光机'));
 });
 console.log('\n合计 '+(good+bad)+' 项，通过 '+good+'，未通过 '+bad+'，执行异常 '+errors);
 process.exitCode=errors?2:bad?1:0;

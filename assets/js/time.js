@@ -52,7 +52,7 @@
     return n + " B";
   }
 
-  var S = { date: "", data: null, state: null, icons: {}, filter: null, online: false };
+  var S = { date: "", data: null, state: null, icons: {}, filter: null };
 
   function getDate(){ return S.date || todayStr(); }
 
@@ -254,7 +254,7 @@
     mount: function(root){
       root.innerHTML = '<div id="tmRoot"></div>';
       S._root = root;
-      if(XB.onConnect) XB.onConnect(function(on){ if(S.visible && !S.online && on) Time.reload(); });
+      // Local usage history is independent of the Termux connection.
     },
 
     show: function(){
@@ -344,7 +344,6 @@
     },
 
     collectNow: function(){
-      if(!XB.online){ XB.toast("连一下 Termux 再试"); }
       call("collect", "", function(r){
         if(r && r.ok) XB.toast("这轮扫了 " + r.scanned + " 条，新增 " + r.added + " 条");
         else if(r && r.error === "no_permission") XB.toast("还没开使用情况访问权限");

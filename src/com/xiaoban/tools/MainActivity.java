@@ -1,6 +1,10 @@
 package com.xiaoban.tools;
 
 import android.app.Activity;
+import android.app.AlertDialog;
+import android.util.Log;
+import android.webkit.JsResult;
+import com.xiaoban.tools.CommandScheduler.Kind;
 import android.app.AppOpsManager;
 import android.app.usage.UsageStats;
 import android.app.usage.UsageStatsManager;
@@ -36,8 +40,6 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.ArrayBlockingQueue;
-import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.RejectedExecutionException;
 
@@ -50,22 +52,18 @@ public class MainActivity extends Activity {
     private static final String TOKEN = "xb7f3a9c2e";
 
     private WebView wv;
+    private AlertDialog question;
+    private JsResult decision;
     private volatile boolean closed;
     private SceneFile snapshots;
-    private static ExecutorService workers(int count, int limit) {
-        return new ThreadPoolExecutor(count, count, 30, TimeUnit.SECONDS, new ArrayBlockingQueue<Runnable>(limit));
-    }
-    private final ExecutorService pool = workers(3, 24);
-    private final ExecutorService info = workers(2, 8);
-    private final ExecutorService changes = workers(1, 2);
-    private final ExecutorService timePool = workers(1, 4);
-
-    static boolean commandReady() {
-        try {
-            JSONObject reply = new JSONObject(LocalHttp.post(TOKEN, "echo xb", true));
-            return reply.getInt("code") == 0 && "xb".equals(reply.optString("out").trim());
-        } catch (Exception e) { return false; }
-    }
+    private final CommandScheduler commands = new CommandScheduler();
+    private final ExecutorService info = CommandScheduler.workers(2, 8);
+    private final ExecutorService timePool = CommandScheduler.workers(1, 4);
+    private static final CommandScheduler.Probe PROBE = new CommandScheduler.Probe(() -> {
+        JSONObject reply = new JSONObject(LocalHttp.post(TOKEN, "echo xb", Kind.PROBE));
+        return Integer.valueOf(0).equals(reply.opt("code")) && "xb".equals(reply.optString("out").trim());
+    });
+    static boolean commandReady() { return PROBE.check(); }
 
     @Override
     protected void onCreate(Bundle b) {
@@ -93,7 +91,28 @@ public class MainActivity extends Activity {
         });
         s.setTextZoom(100);
         s.setSupportZoom(false);
-        wv.setWebChromeClient(new WebChromeClient());
+        wv.setWebChromeClient(new WebChromeClient() {
+            @Override public boolean onJsConfirm(WebView view, String url, String message, JsResult result) {
+                // Some WebView versions supply just the file origin for local dialogs.
+                boolean local = ENTRY.equals(url) || "file://".equals(url) || "file:///".equals(url);
+                if (closed || isFinishing() || view != wv || !local || !ENTRY.equals(view.getUrl()) || decision != null) {
+                    result.cancel();
+                    return true;
+                }
+                decision = result;
+                try {
+                    question = new AlertDialog.Builder(MainActivity.this)
+                            .setTitle(R.string.app_name).setMessage(message)
+                            .setPositiveButton("确认", (d, which) -> answer(result, true))
+                            .setNegativeButton("取消", (d, which) -> answer(result, false))
+                            .setOnCancelListener(d -> answer(result, false))
+                            .setOnDismissListener(d -> answer(result, false))
+                            .create();
+                    question.show();
+                } catch (RuntimeException unavailable) { answer(result, false); }
+                return true;
+            }
+        });
         wv.setVerticalScrollBarEnabled(false);
         wv.setOverScrollMode(WebView.OVER_SCROLL_NEVER);
         wv.addJavascriptInterface(new Bridge(), "Native");
@@ -107,6 +126,14 @@ public class MainActivity extends Activity {
         }
         if (getSharedPreferences(PREFS, 0).getBoolean("guardian", true)) startGuardian();
         if (TimeService.isEnabled(this)) TimeService.start(this);
+    }
+
+    private void answer(JsResult result, boolean accepted) {
+        if (decision != result || result == null) return;
+        decision = null;
+        question = null;
+        if (accepted && !closed && !isFinishing()) result.confirm();
+        else result.cancel();
     }
 
     private void startGuardian() {
@@ -148,6 +175,19 @@ public class MainActivity extends Activity {
                     android.widget.Toast.makeText(MainActivity.this, "请在系统设置中查找使用情况访问", android.widget.Toast.LENGTH_LONG).show();
                 }
             });
+        }
+
+        @JavascriptInterface public boolean suggestMillet() {
+            android.content.SharedPreferences prefs = getSharedPreferences(PREFS, 0);
+            if (prefs.contains("millet") || !"xiaomi".equalsIgnoreCase(android.os.Build.MANUFACTURER))
+                return false;
+            try {
+                UserManager users = getSystemService(UserManager.class);
+                android.content.pm.PackageInfo app = getPackageManager().getPackageInfo(getPackageName(), 0);
+                boolean upgrade = app.firstInstallTime > 0 && app.firstInstallTime < app.lastUpdateTime;
+                return GuardPolicy.suggestMillet(users != null && users.isSystemUser(), upgrade,
+                        guardianOn(), prefs.contains("millet"));
+            } catch (Exception unknown) { return false; }
         }
 
         @JavascriptInterface public boolean milletOn() {
@@ -315,8 +355,11 @@ public class MainActivity extends Activity {
             return arr.toString();
         }
 
-        @JavascriptInterface public void run(String cmd, String id) { submit(cmd, id, false); }
-        @JavascriptInterface public void runWrite(String cmd, String id) { submit(cmd, id, true); }
+        @JavascriptInterface public void run(String cmd, String id) {
+            submit(cmd, id, "echo xb".equals(cmd) ? Kind.PROBE : Kind.COMMAND);
+        }
+        @JavascriptInterface public void query(String cmd, String id) { submit(cmd, id, Kind.SUMMARY); }
+        @JavascriptInterface public void runWrite(String cmd, String id) { submit(cmd, id, Kind.WRITE); }
 
         /** 使用时光机：op = state | day | setEnabled | setExcluded | collect | clear | export | icons */
         @JavascriptInterface public void timeRequest(String op, String arg, String id) {
@@ -335,29 +378,42 @@ public class MainActivity extends Activity {
         }
     }
 
-    private void submit(String cmd, String id, boolean write) {
+    private void submit(String cmd, String id, Kind kind) {
         if (closed) return;
+        boolean write = kind == Kind.WRITE;
         if (cmd == null || cmd.isEmpty() || cmd.length() > 262144 || (write && !WRITES.submitted(owner))) {
             respond("__sh", id, "{\"code\":-1,\"out\":\"\",\"err\":\"rejected\"}");
             return;
         }
+        Runnable busy = () -> {
+            if (write) WRITES.finished(owner);
+            if (!closed) Log.w("XbTools", kind + " queue busy");
+            respond("__sh", id, "{\"code\":-1,\"out\":\"\",\"err\":\"busy\"}");
+        };
         try {
-            (write ? changes : pool).execute(() -> {
+            commands.execute(kind, () -> {
                 String result;
+                long start = System.nanoTime();
                 try {
                     if (closed) return;
-                    // If the foreground Android user changed after the last read, do not mutate user 0.
-                    String request = write ? "[ \"$(am get-current-user)\" = 0 ] || exit 125\n" + cmd : cmd;
-                    result = LocalHttp.post(TOKEN, request, "echo xb".equals(cmd));
+                    if (kind == Kind.PROBE) {
+                        result = commandReady() ? "{\"code\":0,\"out\":\"xb\"}" :
+                                "{\"code\":-1,\"out\":\"\",\"err\":\"unavailable\"}";
+                    } else {
+                        String request = write ? "[ \"$(am get-current-user)\" = 0 ] || exit 125\n" + cmd : cmd;
+                        result = LocalHttp.post(TOKEN, request, kind);
+                    }
                 } catch (Exception e) {
                     result = "{\"code\":-1,\"out\":\"\",\"err\":\"outcome_unknown\"}";
-                } finally { if (write) WRITES.finished(owner); }
+                } finally {
+                    if (write) WRITES.finished(owner);
+                    long ms = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
+                    // Never include commands, response bodies, credentials or exception messages.
+                    if (ms >= 4000) Log.w("XbTools", kind + " took " + ms + " ms");
+                }
                 respond("__sh", id, result);
-            });
-        } catch (RejectedExecutionException e) {
-            if (write) WRITES.finished(owner);
-            respond("__sh", id, "{\"code\":-1,\"out\":\"\",\"err\":\"busy\"}");
-        }
+            }, busy);
+        } catch (RejectedExecutionException e) { busy.run(); }
     }
 
     private void respond(String handler, String id, String value) {
@@ -370,10 +426,12 @@ public class MainActivity extends Activity {
 
     @Override protected void onDestroy() {
         synchronized (WRITES) { closed = true; WRITES.end(owner); }
-        pool.shutdownNow();
+        AlertDialog pending = question;
+        answer(decision, false);
+        if (pending != null) pending.dismiss();
+        commands.close();
         info.shutdownNow();
         timePool.shutdownNow();
-        changes.shutdown(); // release the lease in finally, even if the Activity was closed.
         if (wv != null) {
             wv.removeJavascriptInterface("Native");
             wv.stopLoading();

@@ -18,15 +18,15 @@
   }
 
   var SVCS = [
-    {p:9999,n:"命令执行"}, {p:7912,n:"执行代理"}, {p:7913,n:"小斑的手"},
+    {p:9999,n:"命令执行"}, {p:7912,n:"执行代理"}, {p:7913,n:"小斑的手 · 可选"},
     {p:8420,n:"表情图"}, {p:8894,n:"游戏下载"}, {p:6800,n:"普通下载"}, {p:9090,n:"代理接口"}
   ];
-  var SVC_CMD = "for p in 9999 7912 7913 8420 8894 6800 9090; do "
-      + "case $p in 9999|7912) path=/ping;; 8420) path=/s/kaixin.png;; 8894) path=/health;; "
-      + "6800) path=/jsonrpc;; 9090) path=/version;; *) path=/;; esac; "
+  var SVC_CMD = "for p in 7912 7913 8420 8894 9090; do "
+      + "case $p in 7912) path=/ping;; 8420) path=/s/kaixin.png;; 8894) path=/health;; "
+      + "9090) path=/version;; *) path=/;; esac; "
       + "printf '%s ' $p; curl -s -m 2 -o /dev/null -w '%{http_code}' http://127.0.0.1:$p$path; echo; done";
 
-  function parseSvc(out){
+  function parseSvc(out,ariaReady){
     var codes={}, up={}, okN=0;
     (out||"").split("\n").forEach(function(l){
       var m=l.trim().match(/^(\d+)\s+(\d{3})$/);
@@ -35,7 +35,7 @@
     SVCS.forEach(function(s){
       // Receiving this reply proves the command path worked. A 4xx proves reachability only.
       var code=codes[s.p];
-      up[s.p]=s.p===9999 || (code>=200 && code<300);
+      up[s.p]=s.p===6800 ? ariaReady : s.p===9999 || (code>=200 && code<300);
       if(up[s.p]) okN++;
     });
     return {up:up,codes:codes,okN:okN,total:SVCS.length,optional:true};
@@ -85,7 +85,7 @@
 
     load: function(){
       var req=++statsId;
-      XB.sh("grep MemAvailable /proc/meminfo | tr -s ' ' | cut -d' ' -f2; "
+      XB.query("grep MemAvailable /proc/meminfo | tr -s ' ' | cut -d' ' -f2; "
           + "cat /sys/class/thermal/thermal_zone0/temp; "
           + "dumpsys battery | grep '  level'; "
           + "dumpsys activity processes | grep -o 'ProcessRecord{[^}]*}' | sort -u | wc -l", function(r){
@@ -121,7 +121,7 @@
         }
         var html=SVCS.map(function(s){
           var on=h.up[s.p], code=h.codes[s.p];
-          var label=on ? "正常" : code>=400 && code<500 ? "可达 "+code :
+          var label=on ? "正常" : s.p===6800 ? "RPC 未确认" : code>=400 && code<500 ? "可达 "+code :
             code===0 ? "未连接" : code ? "异常 "+code : "未知";
           return '<div class="svc'+(on?' on':'')+'"><i class="dot '+(on?'ok':code>=500?'bad':'')+'"></i>'
             +'<div><b>'+XB.esc(s.n)+'</b><span>'+s.p+' '+label+'</span></div></div>';
@@ -227,14 +227,19 @@
     }
   };
 
-  /* 首页等页面从这里要服务体检结果（缓存 1 分钟） */
+  /* 状态页使用。下载的可用性由实际 RPC 结果决定。 */
   if(XB.provider) XB.provider.register("health", {
     ttl: 60 * 1000,
     fetch: function(done){
-      XB.sh(SVC_CMD, function(r){
-        if(r.code !== 0 || !r.out){ done("服务没响应"); return; }
-        done(null, parseSvc(r.out));
-      });
+      var report=null, aria=null;
+      function finish(){
+        if(!report || aria===null) return;
+        if(report.code!==0 || !report.out){ done("服务没响应"); return; }
+        done(null,parseSvc(report.out,aria));
+      }
+      XB.query(SVC_CMD,function(r){ report=r; finish(); });
+      if(window.Dl && Dl.probe) Dl.probe(function(up){ aria=up; finish(); });
+      else { aria=false; finish(); }
     }
   });
 

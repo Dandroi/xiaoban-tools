@@ -83,7 +83,7 @@
             + C + "/providers/proxies | grep -oE '\"(套餐到期|剩余流量|距离下次重置剩余)[^\"]*\"' | sort -u; echo '##'; "
             + C + "/rules | grep -o '\"proxy\":\"[^\"]*\"' | sort | uniq -c | sort -rn | head -2";
 
-    XB.sh(cmd, function(r){
+    XB.query(cmd, function(r){
       var out = r.out || "";
       if(!out || out.indexOf("##") < 0){
         S.ok = false; S.err = "没读到 Clash（梯子开着吗？接口 9090 没通）"; render();

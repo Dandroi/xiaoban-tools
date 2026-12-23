@@ -8,6 +8,11 @@ final class GuardPolicy {
     private boolean checked;
     private long nextFix;
 
+    // An explicit off is a choice too. No writes are enabled by an upgrade.
+    static boolean suggestMillet(boolean supported, boolean upgraded, boolean guardian, boolean hasChoice) {
+        return supported && upgraded && guardian && !hasChoice;
+    }
+
     // Only notify on transitions. One failed probe is not an outage.
     String probe(boolean ok) {
         boolean first = !checked;
