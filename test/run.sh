@@ -10,3 +10,5 @@ compiler=(javac)
 if ! command -v javac >/dev/null; then compiler=(java -m jdk.compiler/com.sun.tools.javac.Main); fi
 "${compiler[@]}" -encoding UTF-8 -d "$classes" src/com/xiaoban/tools/{DeviceGate,GuardPolicy}.java test/java/RuntimeTest.java
 java -cp "$classes" com.xiaoban.tools.RuntimeTest
+"${compiler[@]}" -encoding UTF-8 -d "$classes" src/com/xiaoban/tools/{TimeEvent,TimeSessions}.java test/java/TimeTest.java
+java -cp "$classes" com.xiaoban.tools.TimeTest

@@ -58,6 +58,7 @@ public class MainActivity extends Activity {
     private final ExecutorService pool = workers(3, 24);
     private final ExecutorService info = workers(2, 8);
     private final ExecutorService changes = workers(1, 2);
+    private final ExecutorService timePool = workers(1, 4);
 
     static boolean commandReady() {
         try {
@@ -105,6 +106,7 @@ public class MainActivity extends Activity {
             requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"}, 9);
         }
         if (getSharedPreferences(PREFS, 0).getBoolean("guardian", true)) startGuardian();
+        if (TimeService.isEnabled(this)) TimeService.start(this);
     }
 
     private void startGuardian() {
@@ -315,6 +317,22 @@ public class MainActivity extends Activity {
 
         @JavascriptInterface public void run(String cmd, String id) { submit(cmd, id, false); }
         @JavascriptInterface public void runWrite(String cmd, String id) { submit(cmd, id, true); }
+
+        /** 使用时光机：op = state | day | setEnabled | setExcluded | collect | clear | export | icons */
+        @JavascriptInterface public void timeRequest(String op, String arg, String id) {
+            if (closed || op == null || id == null) return;
+            try {
+                timePool.execute(() -> {
+                    if (closed) return;
+                    String value;
+                    try { value = TimeApi.handle(MainActivity.this, op, arg == null ? "" : arg); }
+                    catch (Throwable t) { value = "{\"e\":\"fail\"}"; }
+                    respond("__tr", id, value);
+                });
+            } catch (RejectedExecutionException full) {
+                respond("__tr", id, "{\"e\":\"busy\"}");
+            }
+        }
     }
 
     private void submit(String cmd, String id, boolean write) {
@@ -354,6 +372,7 @@ public class MainActivity extends Activity {
         synchronized (WRITES) { closed = true; WRITES.end(owner); }
         pool.shutdownNow();
         info.shutdownNow();
+        timePool.shutdownNow();
         changes.shutdown(); // release the lease in finally, even if the Activity was closed.
         if (wv != null) {
             wv.removeJavascriptInterface("Native");

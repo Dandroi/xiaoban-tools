@@ -148,6 +148,12 @@
          +   '</div>'
          + '</div>';
 
+      /* 2. 使用时光机入口 */
+      h += '<button class="tmentry" onclick="XB.nav.goto(\'time\')">'
+         +   '<span class="tmeic"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/><path d="M12 7v5l3 2"/></svg></span>'
+         +   '<span class="tmetx"><b>使用时光机</b><i>看看今天用了多久手机</i></span>'
+         +   '<span class="tmechev">›</span></button>';
+
       /* 2. 需要注意 */
       var al = deriveAlerts(), checking=XB.checked===false;
       h += '<div class="card">'
