@@ -1,6 +1,6 @@
 /* device.js —— 设备状态读写（V1.1a）
  * 只做三件事：一次 shell 读完设备状态 / 写指定值 / 回读验证。
- * 还没接进场景按钮（场景引擎是下一步 V1.1）。
+ * 场景引擎通过这里读写系统状态。
  *
  * 硬原则：任何即将被场景修改的字段读不到（空 / null / 不是数字），就报错，不猜默认值。
  * 一次 XB.sh 用带字段名的文本协议读，JS 负责解析。
@@ -16,7 +16,7 @@
     + "printf 'zen_mode=%s\\n' \"$(settings get global zen_mode)\"\n"
     + "printf 'current_user=%s\\n' \"$(am get-current-user)\"\n"
     + "echo 'disabled_packages<<'\n"
-    + "pm list packages -d --user 0\n"
+    + "pm list packages -d --user 0 || exit 1\n"
     + "echo '>>'";
 
   var NEED = ["window_animation", "transition_animation", "animator_duration",
@@ -30,12 +30,16 @@
   }
 
   function parseState(out){
-    var kv = {}, disabled = [], inDis = false;
+    var kv = {}, disabled = [], inDis = false, ended = false;
     String(out || "").split("\n").forEach(function(raw){
       var l = raw.trim();
-      if(l === "disabled_packages<<"){ inDis = true; return; }
-      if(l === ">>"){ inDis = false; return; }
-      if(inDis){ if(l) disabled.push(l.replace(/^package:/, "")); return; }
+      if(l === "disabled_packages<<" && !inDis && !ended){ inDis = true; return; }
+      if(l === ">>" && inDis){ inDis = false; ended = true; return; }
+      if(inDis && l){
+        if(!/^package:[a-zA-Z0-9_.]+$/.test(l)) throw new Error("应用状态行异常");
+        disabled.push(l.slice(8));
+        return;
+      }
       var i = l.indexOf("=");
       if(i > 0) kv[l.slice(0, i)] = l.slice(i + 1).trim();
     });
@@ -44,6 +48,7 @@
       return kv[k] === undefined || kv[k] === "" || kv[k] === "null";
     });
     if(miss.length) throw new Error("字段读取失败：" + miss.join(","));
+    if(!ended || inDis) throw new Error("禁用应用列表不完整");
 
     var st = {
       schemaVersion: 1,
@@ -59,11 +64,11 @@
       frozen: disabled
     };
 
-    if(isNaN(st.userId)) throw new Error("current_user 不是数字");
-    if(isNaN(st.animation.window) || isNaN(st.animation.transition) || isNaN(st.animation.animator))
+    if(!Number.isSafeInteger(st.userId) || st.userId < 0) throw new Error("current_user 异常");
+    if(![st.animation.window,st.animation.transition,st.animation.animator].every(function(n){ return Number.isFinite(n) && n >= 0; }))
       throw new Error("动画缩放不是数字");
-    if(isNaN(st.brightness.value) || isNaN(st.brightness.mode)) throw new Error("亮度字段不是数字");
-    if(isNaN(st.zen.mode)) throw new Error("zen_mode 不是数字");
+    if(!Number.isSafeInteger(st.brightness.value) || st.brightness.value < 0 || [0,1].indexOf(st.brightness.mode)<0) throw new Error("亮度字段异常");
+    if([0,1,2,3].indexOf(st.zen.mode)<0) throw new Error("zen_mode 异常");
     return st;
   }
 
@@ -129,7 +134,7 @@
     var res = {};
     pkgs.forEach(function(p){
       var v = kv[p];
-      res[p] = (v === undefined || v === "") ? null : Number(v);
+      res[p] = /^[0-4]$/.test(v) ? Number(v) : null;
     });
     return res;
   }
@@ -153,6 +158,8 @@
     return bad;
   }
 
+  function mutate(cmd, cb){ XB.sh(cmd,cb,true); }
+
   XB.device = {
 
     READ_CMD: READ_CMD,
@@ -162,7 +169,7 @@
     /* cb(err, state) */
     readState: function(cb){
       XB.sh(READ_CMD, function(r){
-        if(r.code !== 0 && !r.out){ cb("读取命令失败：" + (r.err || ("exit " + r.code))); return; }
+        if(r.code !== 0){ cb("读取命令失败：" + (r.err || ("exit " + r.code))); return; }
         var st;
         try{ st = parseState(r.out); }
         catch(e){ cb(e.message || String(e)); return; }
@@ -176,10 +183,11 @@
       try{ steps = buildPatchSteps(patch); }
       catch(e){ cb(e.message || String(e)); return; }
       if(!steps.length){ cb(null); return; }
-      XB.sh(buildPatchScript(steps), function(r){
+      mutate(buildPatchScript(steps), function(r){
         var out = r.out || "";
-        if(out.indexOf("XB_OK") < 0){
+        if(r.code !== 0 || !/^XB_OK\s*$/m.test(out)){
           var m = out.match(/XB_FAIL:([^\s;]+)/);
+          if(!m) return cb("outcome_unknown");
           cb("写入没成功" + (m ? "（" + m[1] + "）" : "") + "：" + (r.err || out || ("exit " + r.code)));
           return;
         }
@@ -191,7 +199,7 @@
     readEnabled: function(pkgs, cb){
       if(!pkgs || !pkgs.length){ cb(null, {}); return; }
       XB.sh(readEnabledCmd(pkgs), function(r){
-        if(r.code !== 0 && !r.out){ cb("读 enabled 失败：" + (r.err || ("exit " + r.code))); return; }
+        if(r.code !== 0){ cb("读 enabled 失败：" + (r.err || ("exit " + r.code))); return; }
         cb(null, parseEnabled(r.out, pkgs));
       });
     },
@@ -214,12 +222,12 @@
       var script = steps.map(function(s){
         return s.cmd + " || echo 'XB_FAIL:" + s.name + "'";
       }).join("; ") + "; echo XB_DONE";
-      XB.sh(script, function(r){
+      mutate(script, function(r){
         var out = r.out || "";
         var failed = [];
         var re = /XB_FAIL:([^\s;]+)/g, m;
         while((m = re.exec(out))) failed.push(m[1]);
-        if(out.indexOf("XB_DONE") < 0){
+        if(r.code !== 0 || !/^XB_DONE\s*$/m.test(out)){
           cb("恢复命令没跑完：" + (r.err || out || ("exit " + r.code)));
           return;
         }

@@ -1,4 +1,4 @@
-/* scene-engine.js —— 场景快照 + 可靠恢复引擎（V1.1b：引擎层，先不接 UI）。
+/* scene-engine.js —— 场景快照 + 恢复引擎。
  *
  * 一个事务文件同时是「快照 + 事务日志」（App 私有目录 scene_txn.json，Java 侧 AtomicFile 写）：
  *   { version, transactionId, sceneId, phase, userId, startedAt, updatedAt,
@@ -31,38 +31,86 @@
   };
 
   var busy = false;
+  var generation = 0;
+  var phases = ["prepared","applying","active","restoring","recovery_required"];
+
+  function validPkg(p){
+    return typeof p === "string" && /^[a-zA-Z][a-zA-Z0-9_]*(\.[a-zA-Z][a-zA-Z0-9_]*)+$/.test(p);
+  }
+  function validPatch(p, spec, exact){
+    function sameKeys(a,b){
+      return !!a && typeof a === "object" && !Array.isArray(a) &&
+        Object.keys(a).sort().join("|") === Object.keys(b).sort().join("|");
+    }
+    return sameKeys(p,spec) && Object.keys(spec).every(function(g){
+      return sameKeys(p[g],spec[g]) && Object.keys(spec[g]).every(function(k){
+        var v=p[g][k];
+        if(exact) return v === spec[g][k];
+        if(g === "animation") return Number.isFinite(v) && v >= 0;
+        if(k === "value") return Number.isSafeInteger(v) && v >= 0;
+        return (g === "zen" ? [0,1,2,3] : [0,1]).indexOf(v) >= 0;
+      });
+    });
+  }
+  function validTxn(t){
+    if(!t || t.version !== 1 || typeof t.transactionId !== "string" || !t.transactionId ||
+       !Number.isSafeInteger(t.userId) || t.userId < 0 || phases.indexOf(t.phase) < 0 ||
+       typeof t.sceneId !== "string" || !Object.prototype.hasOwnProperty.call(SCENES,t.sceneId)) return false;
+    var spec=SCENES[t.sceneId].target, seen=Object.create(null);
+    return validPatch(t.before,spec,false) && validPatch(t.target,spec,true) &&
+      Array.isArray(t.freeze) && t.freeze.every(function(it){
+        if(!it || !validPkg(it.pkg) || seen[it.pkg] || [0,1,2,3,4].indexOf(it.before)<0) return false;
+        seen[it.pkg]=true;
+        return true;
+      });
+  }
 
   /* ---------- 快照文件（Java Native bridge） ---------- */
+  var expected = new WeakMap();
   function loadTxn(cb){
     if(typeof Native === "undefined" || !Native.loadSceneSnapshot) return cb("no_bridge");
     var raw;
     try{ raw = Native.loadSceneSnapshot(); }catch(e){ return cb("bridge_error"); }
     var o;
     try{ o = JSON.parse(raw); }catch(e){ return cb("corrupt"); }
-    if(!o || o.state === "none") return cb(null, null);
+    if(!o) return cb("corrupt");
+    if(o.state === "none") return cb(null, null);
     if(o.state === "corrupt") return cb("corrupt");
     if(o.state !== "ok" || typeof o.text !== "string") return cb("corrupt");
     var txn;
     try{ txn = JSON.parse(o.text); }catch(e){ return cb("corrupt"); }
-    if(!txn || typeof txn !== "object" || txn.version !== 1) return cb("corrupt");
+    if(!validTxn(txn)) return cb("corrupt");
+    expected.set(txn,o.text);
     return cb(null, txn);
   }
 
   function saveTxn(txn, cb){
-    if(typeof Native === "undefined" || !Native.saveSceneSnapshot) return cb("no_bridge");
-    var r;
-    try{ r = Native.saveSceneSnapshot(JSON.stringify(txn)); }catch(e){ return cb("bridge_error"); }
+    var r, next=JSON.stringify(txn);
+    try{
+      r=Native.updateSceneSnapshot ? Native.updateSceneSnapshot(expected.get(txn)||"",next) :
+        Native.saveSceneSnapshot(next);
+    }catch(e){ return cb("bridge_error"); }
     if(r !== "ok") return cb(String(r || "save_failed"));
-    return cb(null);
+    expected.set(txn,next);
+    cb(null);
   }
 
-  function clearTxn(cb){
-    if(typeof Native === "undefined" || !Native.clearSceneSnapshot) return cb("no_bridge");
-    var r;
-    try{ r = Native.clearSceneSnapshot(); }catch(e){ return cb("bridge_error"); }
-    if(r !== "ok") return cb(String(r || "clear_failed"));
-    return cb(null);
+  function clearMatching(txn, cb){
+    var temporary=!busy, old=expected.get(txn);
+    if(!old) return cb("snapshot_changed");
+    if(temporary && XB.writer && !XB.writer.begin()) return cb("snapshot_changed");
+    var r="err:changed";
+    try{
+      if(Native.updateSceneSnapshot) r=Native.updateSceneSnapshot(old,"");
+      else loadTxn(function(err,current){
+        if(!err && current && expected.get(current) === old) r=Native.clearSceneSnapshot();
+      });
+    }catch(e){ r="bridge_error"; }
+    finally{ if(temporary && XB.writer) XB.writer.end(); }
+    cb(r==="ok" ? null : r==="err:changed" ? "snapshot_changed" : r);
   }
+
+  function mutate(cmd, cb){ XB.sh(cmd,cb,true); }
 
   /* ---------- 小工具 ---------- */
   function clone(o){ return JSON.parse(JSON.stringify(o)); }
@@ -117,33 +165,36 @@
     (txn.freeze || []).forEach(function(it){
       if(!wasEnabled(it.before)) return;
       if((st.frozen || []).indexOf(it.pkg) >= 0) bad.push("freeze." + it.pkg);
-      else if(enabledMap && enabledMap[it.pkg] != null && Number(enabledMap[it.pkg]) !== Number(it.before))
+      else if(!enabledMap || enabledMap[it.pkg] !== it.before)
         bad.push("enabled." + it.pkg);
     });
     return bad;
   }
 
-  function isTimeout(err){ return /timeout/i.test(String(err || "")); }
+  function uncertain(err){ return /timeout|timed out|outcome_unknown/i.test(String(err || "")); }
 
   /* 指令超时（cmdserver 说 timeout）：执行结果不确定，别急着补偿或开新事务，标 recovery_required 留着 */
   function markRecovery(txn, why, cb){
     txn.phase = "recovery_required";
     txn.updatedAt = Date.now();
     txn.lastError = why;
-    saveTxn(txn, function(){ cb(fail("recovery_required", why)); });
+    saveTxn(txn, function(e){ cb(fail("recovery_required", e ? why + " / " + e : why)); });
   }
 
   /* ---------- 冻结 / 解冻 ---------- */
   function applyFreeze(txn, cb){
+    if(XB.protectedPackage && txn.freeze.some(function(it){return XB.protectedPackage(it.pkg);}))
+      return cb("protected_package");
     var list = (txn.freeze || []).filter(function(it){ return wasEnabled(it.before); });
     if(!list.length){ cb(null); return; }
     var script = list.map(function(it){
       return "pm disable-user --user 0 " + it.pkg + " || { echo 'XB_FAIL:freeze:" + it.pkg + "'; exit 1; }";
     }).join("; ") + "; echo XB_OK";
-    XB.sh(script, function(r){
+    mutate(script, function(r){
       var out = r.out || "";
-      if(out.indexOf("XB_OK") < 0){
+      if(r.code !== 0 || !/^XB_OK\s*$/m.test(out)){
         var m = out.match(/XB_FAIL:([^\s;]+)/);
+        if(!m) return cb("outcome_unknown");
         cb("冻结没成功" + (m ? "（" + m[1] + "）" : ""));
       }else cb(null);
     });
@@ -157,11 +208,11 @@
       var c = (Number(it.before) === 0) ? ("pm default-state " + it.pkg) : ("pm enable " + it.pkg);
       return c + " || echo 'XB_FAIL:unfreeze:" + it.pkg + "'";
     }).join("; ") + "; echo XB_DONE";
-    XB.sh(script, function(r){
+    mutate(script, function(r){
       var out = r.out || "";
       var failed = [], re = /XB_FAIL:([^\s;]+)/g, m;
       while((m = re.exec(out))) failed.push(m[1]);
-      if(out.indexOf("XB_DONE") < 0) return cb("解冻命令没跑完");
+      if(r.code !== 0 || !/^XB_DONE\s*$/m.test(out)) return cb("解冻命令没跑完");
       cb(null, {ok: failed.length === 0, failed: failed});
     });
   }
@@ -178,15 +229,18 @@
     var spec = SCENES[sceneId];
     XB.device.readState(function(rerr, st){
       if(rerr) return cb(fail("read_failed", rerr));
+      if(st.userId !== 0) return cb(fail("user_mismatch"));
 
       var pkgs = spec.freeze ? freezeTargets() : [];
+      if((XB.protectedPackage && pkgs.some(XB.protectedPackage)) || !pkgs.every(validPkg) || new Set(pkgs).size !== pkgs.length)
+        return cb(fail("read_failed", "请核对冻结名单"));
       XB.device.readEnabled(pkgs, function(eerr, enabledMap){
         if(eerr) return cb(fail("read_failed", eerr));
         var freeze = [];
         var badPkg = null;
         pkgs.forEach(function(p){
           var v = enabledMap[p];
-          if(v === null || v === undefined) badPkg = p;
+          if([0,1,2,3,4].indexOf(v)<0) badPkg = p;
           freeze.push({ pkg: p, before: v });
         });
         if(badPkg) return cb(fail("read_failed", "读不到应用状态：" + badPkg));
@@ -203,6 +257,7 @@
           target: clone(spec.target),
           freeze: freeze
         };
+        if(!validTxn(txn)) return cb(fail("read_failed","场景原值不完整"));
         saveTxn(txn, function(serr){
           if(serr) return cb(fail("snapshot_save_failed", serr));
           applyTxn(txn, cb);
@@ -212,40 +267,46 @@
   }
 
   /* 已经写好快照，开始动设备 */
-  function applyTxn(txn, cb){
+  function applyTxn(txn, cb, realign){
     txn.phase = "applying";
     txn.updatedAt = Date.now();
     saveTxn(txn, function(serr){
       if(serr) return cb(fail("snapshot_save_failed", serr));
 
+      function stop(reason, detail){
+        if(realign) return markRecovery(txn, "realign_" + reason, cb);
+        compensate(txn, reason, detail, cb);
+      }
       XB.device.applyPatch(txn.target, function(aerr){
         if(aerr){
-          if(isTimeout(aerr)) return markRecovery(txn, "apply_timeout", cb);
-          return compensate(txn, "apply_failed", aerr, cb);
+          if(uncertain(aerr)) return markRecovery(txn, "apply_unknown", cb);
+          return stop("apply_failed", aerr);
         }
 
         applyFreeze(txn, function(ferr){
           if(ferr){
-            if(isTimeout(ferr)) return markRecovery(txn, "apply_timeout", cb);
-            return compensate(txn, "apply_failed", ferr, cb);
+            if(uncertain(ferr)) return markRecovery(txn, "freeze_unknown", cb);
+            return stop("apply_failed", ferr);
           }
 
           XB.device.readState(function(re, st){
-            if(re) return compensate(txn, "verify_failed", re, cb);
+            if(re) return stop("verify_failed", re);
+            if(st.userId !== txn.userId) return markRecovery(txn,"user_mismatch",cb);
             var bad = verifyActive(txn, st);
-            if(bad.length) return compensate(txn, "verify_failed", bad.join(","), cb);
+            if(bad.length) return stop("verify_failed", bad.join(","));
 
             txn.phase = "active";
             txn.updatedAt = Date.now();
             saveTxn(txn, function(serr2){
-              if(serr2) return cb(fail("snapshot_save_failed", serr2));
+              if(serr2) return markRecovery(txn, "active_save_failed", cb);
 
+              if(realign) return cb({ok:true,sceneId:txn.sceneId,realigned:true});
               /* 不可逆的 am kill-all 放最后：失败只提示，不回滚场景 */
               var spec = SCENES[txn.sceneId];
               if(spec && spec.killAll){
-                XB.sh("am kill-all; echo XB_OK", function(kr){
-                  var kw = (kr.out || "").indexOf("XB_OK") < 0 ? "清后台没成功" : "";
-                  cb({ ok: true, sceneId: txn.sceneId, warning: kw || undefined });
+                mutate("am kill-all && echo XB_OK", function(kr){
+                  var kw = kr.code !== 0 || (kr.out || "").indexOf("XB_OK") < 0 ? "清后台没成功" : "";
+                  cb({ ok: true, sceneId: txn.sceneId, frozenCount: txn.freeze.filter(function(it){ return wasEnabled(it.before); }).length, warning: kw || undefined });
                 });
               }else{
                 cb({ ok: true, sceneId: txn.sceneId });
@@ -270,16 +331,26 @@
 
   /* 按快照恢复：各项独立做，最后统一回读验证；还有没恢复的就 recovery_required 保留快照 */
   function restoreTxn(txn, cb){
+    if(txn.userId !== 0) return cb("user_mismatch");
+    XB.device.readState(function(e, st){
+      if(e) return cb("read_failed");
+      if(st.userId !== txn.userId) return cb("user_mismatch");
+      // prepared 落盘后还没有任何系统写入。手动退出只丢弃准备记录。
+      if(txn.phase === "prepared") return clearMatching(txn, cb);
+      restoreAfterCheck(txn,cb);
+    });
+  }
+  function restoreAfterCheck(txn, cb){
     txn.phase = "restoring";
     txn.updatedAt = Date.now();
     saveTxn(txn, function(serr){
       if(serr) return cb("snapshot_write_failed");
 
-      unfreeze(txn, function(){
+      unfreeze(txn, function(uerr){
         XB.device.applyPatchAll(txn.before, function(aerr){
           function finish(bad){
             if(!bad.length){
-              clearTxn(function(cerr){
+              clearMatching(txn, function(cerr){
                 if(cerr) return cb("快照清除失败：" + cerr);
                 cb(null, { ok: true, sceneId: txn.sceneId });
               });
@@ -293,11 +364,15 @@
             }
           }
           XB.device.readState(function(re, st){
-            if(re) return finish(["read:" + re]);
+            var pending = [];
+            if(uerr) pending.push("unfreeze_unknown");
+            if(aerr) pending.push("restore_unknown");
+            if(re) return finish(pending.concat(["read:" + re]));
+            if(st.userId !== txn.userId) return finish(["user_mismatch"]);
             var pkgs = (txn.freeze || []).filter(function(it){ return wasEnabled(it.before); }).map(function(it){ return it.pkg; });
             XB.device.readEnabled(pkgs, function(e2, en){
               if(e2) return finish(["read:" + e2]);
-              finish(verifyRestored(txn, st, en));
+              finish(pending.concat(verifyRestored(txn, st, en)));
             });
           });
         });
@@ -316,60 +391,62 @@
     activate: function(sceneId, cb){
       cb = cb || function(){};
       if(busy) return cb(fail("busy"));
-      if(!SCENES[sceneId]) return cb(fail("unknown_scene"));
+      if(XB.configBusy) return cb(fail("config_loading"));
+      if(typeof sceneId !== "string" || !Object.prototype.hasOwnProperty.call(SCENES,sceneId))
+        return cb(fail("unknown_scene"));
 
+      if(XB.writer && !XB.writer.begin()) return cb(fail("busy"));
       busy = true;
-      function done(r){ busy = false; cb(r); }
+      generation++;
+      function done(r){ busy = false; if(XB.writer) XB.writer.end(); cb(r); }
 
       loadTxn(function(lerr, txn){
         if(lerr) return done(fail("snapshot_corrupt", lerr));
 
         /* 没有快照：直接开新事务 */
         if(!txn) return startNew(sceneId, done);
+        if(txn.userId !== 0) return done(fail("user_mismatch"));
+        if(txn.phase !== "active") return done(fail("recovery_required"));
 
         /* 重复点当前场景：只验证；状态偏离就按原快照 target 对齐，不覆盖 before */
         if(txn.sceneId === sceneId && txn.phase === "active"){
           XB.device.readState(function(e, st){
             if(e) return done(fail("unknown", e));
+            if(st.userId !== txn.userId) return done(fail("user_mismatch"));
             var bad = verifyActive(txn, st);
             if(!bad.length) return done({ ok: true, alreadyActive: true, sceneId: sceneId });
-            XB.device.applyPatch(txn.target, function(aerr){
-              if(aerr) return done(fail("apply_failed", aerr));
-              applyFreeze(txn, function(ferr){
-                if(ferr) return done(fail("apply_failed", ferr));
-                XB.device.readState(function(e2, st2){
-                  if(e2) return done(fail("unknown", e2));
-                  var bad2 = verifyActive(txn, st2);
-                  if(bad2.length) return done(fail("verify_failed", bad2.join(",")));
-                  done({ ok: true, sceneId: sceneId, realigned: true });
-                });
-              });
-            });
+            // 重新对齐也要先写 applying，保留初始 before，不重复清后台。
+            applyTxn(txn,done,true);
           });
           return;
         }
 
-        /* 有旧事务（换场景 / 没走完 / 要恢复）：先恢复旧场景，恢复失败就停，不切 */
+        /* 只有已生效的场景可以直接切换。中断的事务需单独确认恢复。 */
         restoreTxn(txn, function(rerr){
-          if(rerr) return done(fail("restore_failed", rerr));
+          if(rerr) return done(fail(rerr === "user_mismatch" ? rerr : "restore_failed", rerr));
           startNew(sceneId, done);
         });
       });
     },
 
     /* 退出场景：按快照恢复；没有快照 = 什么都不做 */
-    restore: function(cb){
+    restore: function(cb, confirmInterrupted){
       cb = cb || function(){};
       if(busy) return cb(fail("busy"));
+      if(XB.writer && !XB.writer.begin()) return cb(fail("busy"));
       busy = true;
-      function done(r){ busy = false; cb(r); }
+      generation++;
+      function done(r){ busy = false; if(XB.writer) XB.writer.end(); cb(r); }
 
       loadTxn(function(lerr, txn){
         if(lerr) return done(fail("snapshot_corrupt", lerr));
         if(!txn) return done({ ok: true, noop: true });
+        if(txn.userId !== 0) return done(fail("user_mismatch"));
+        if(txn.phase !== "active" && txn.phase !== "prepared" &&
+           confirmInterrupted && !confirmInterrupted()) return done(fail("cancelled"));
         restoreTxn(txn, function(rerr){
-          if(rerr) return done(fail("restore_failed", rerr));
-          done({ ok: true, sceneId: txn.sceneId });
+          if(rerr) return done(fail(rerr === "user_mismatch" ? rerr : "restore_failed", rerr));
+          done({ ok: true, sceneId: txn.sceneId, preparedOnly: txn.phase === "prepared" });
         });
       });
     },
@@ -377,18 +454,27 @@
     /* 启动/重连后的对账：快照 vs 真实设备。cb(err, {state, sceneId?, mismatches?}) */
     reconcile: function(cb){
       cb = cb || function(){};
+      if(busy) return cb("busy");
+      var mine=++generation;
       loadTxn(function(lerr, txn){
         if(lerr) return cb(null, { state: "corrupt", error: String(lerr) });
         if(!txn) return cb(null, { state: "idle" });
 
         XB.device.readState(function(e, st){
+          if(busy || mine !== generation) return cb("superseded");
           if(e) return cb(null, { state: "unknown", sceneId: txn.sceneId, phase: txn.phase, error: String(e) });
-          if(txn.userId !== st.userId)
+          if(txn.userId !== 0 || txn.userId !== st.userId)
             return cb(null, { state: "user_mismatch", sceneId: txn.sceneId, phase: txn.phase });
 
           if(txn.phase === "prepared"){
             var bad = XB.device.compare(txn.before, st);
-            if(!bad.length){ clearTxn(function(){}); return cb(null, { state: "idle" }); }
+            if(!bad.length){
+              return clearMatching(txn, function(ce){
+                if(ce === "snapshot_changed") return cb("superseded");
+                if(ce) return cb(null,{state:"recovery_required",phase:txn.phase,sceneId:txn.sceneId,error:ce});
+                cb(null,{state:"idle"});
+              });
+            }
             return cb(null, { state: "recovery_required", sceneId: txn.sceneId, phase: txn.phase, mismatches: bad });
           }
 

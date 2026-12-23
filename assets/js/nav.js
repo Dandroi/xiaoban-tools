@@ -150,12 +150,14 @@
 
   function goto(id){
     if(!findNode(id)) return;
-    if(curId && curId !== id) callHide(curId);
+    if(curId && curId !== id){ callHide(curId); }
     showNode(id);
   }
 
   /* 返回键：子页面 → 所属 Hub → 首页 → 交给系统退出 */
   function back(){
+    var sheet=XB.$("sheet");
+    if(sheet && sheet.classList.contains("on")){ XB.closeSheet(); return true; }
     if(!curId) return false;
     var n = findNode(curId);
     if(!n) return false;
@@ -178,7 +180,15 @@
     goto("home");
   }
 
-  XB.nav = { start: start, goto: goto, back: back, current: function(){ return curId; } };
+  XB.nav = {
+    start:start, goto:goto, back:back, current:function(){return curId;},
+    suspend:function(){callHide(curId);},
+    resume:function(){
+      var d=defOf(findNode(curId));
+      if(d && d.show) d.show();
+      else if(curId) refreshHub(findNode(curId).top);
+    }
+  };
   /* Android 返回键（MainActivity.onBackPressed 会问这个函数） */
   window.__xbBack = function(){ return back(); };
 })();

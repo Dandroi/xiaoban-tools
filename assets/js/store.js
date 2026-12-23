@@ -68,6 +68,10 @@
         if(cb) cb(null, st.data);
         return;
       }
+      if(!force && def._retryAt && Date.now()<def._retryAt){
+        if(cb) cb(st.error || "retry_later",st.data);
+        return;
+      }
       if(def._busy){
         if(cb) def._q.push(cb);
         return;
@@ -75,7 +79,14 @@
       def._busy = true;
       XB.store.set(id, { status: "loading", error: "" });
 
+      var finished=false;
       var done = function(err, data){
+        if(finished) return;
+        finished=true;
+        var q=def._q;
+        def._q=[];
+        def._failures=err ? Math.min((def._failures || 0)+1,5) : 0;
+        def._retryAt=err ? Date.now()+Math.min(60000,5000*Math.pow(2,def._failures-1)) : 0;
         def._busy = false;
         if(err){
           var prev = XB.store.get(id);
@@ -86,8 +97,6 @@
         }else{
           XB.store.set(id, { status: "ok", data: data == null ? null : data, updatedAt: Date.now(), error: "" });
         }
-        var q = def._q;
-        def._q = [];
         for(var i = 0; i < q.length; i++){ try{ q[i](err, data); }catch(e){} }
         if(cb) cb(err, data);
       };

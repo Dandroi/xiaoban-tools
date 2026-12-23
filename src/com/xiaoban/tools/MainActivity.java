@@ -10,8 +10,13 @@ import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageManager;
 import android.graphics.Color;
 import android.os.Bundle;
-import android.util.AtomicFile;
+import android.net.Uri;
+import android.os.UserManager;
+import android.provider.Settings;
 import android.webkit.JavascriptInterface;
+import android.webkit.WebViewClient;
+import android.webkit.WebResourceRequest;
+import android.webkit.WebResourceResponse;
 import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
 import android.webkit.WebSettings;
@@ -20,13 +25,7 @@ import android.webkit.WebView;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
-import java.io.ByteArrayOutputStream;
-import java.io.File;
-import java.io.FileOutputStream;
-import java.io.InputStream;
-import java.io.OutputStream;
-import java.net.HttpURLConnection;
-import java.net.URL;
+import java.io.ByteArrayInputStream;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Calendar;
@@ -37,30 +36,60 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.RejectedExecutionException;
 
-/**
- * 小斑工具 —— 界面是 WebView 里的网页，真正的 shell 活全交给 Termux 里的 cmdserver
- * （127.0.0.1:9999，shell 权限）。app 自己没有任何系统权限，所以按钮失效 = Termux 没跑。
- */
+/** Local-only UI. Settings, usage access and the Termux bridge have separate lifetimes. */
 public class MainActivity extends Activity {
-
-    private static final String API = "http://127.0.0.1:9999";
+    private static final DeviceGate WRITES = new DeviceGate();
+    private final Object owner = new Object();
+    private static final String ENTRY = "file:///android_asset/index.html";
     private static final String PREFS = "xb_tools";
     private static final String TOKEN = "xb7f3a9c2e";
 
     private WebView wv;
-    private final ExecutorService pool = Executors.newFixedThreadPool(3);
+    private volatile boolean closed;
+    private SceneFile snapshots;
+    private static ExecutorService workers(int count, int limit) {
+        return new ThreadPoolExecutor(count, count, 30, TimeUnit.SECONDS, new ArrayBlockingQueue<Runnable>(limit));
+    }
+    private final ExecutorService pool = workers(3, 24);
+    private final ExecutorService info = workers(2, 8);
+    private final ExecutorService changes = workers(1, 2);
+
+    static boolean commandReady() {
+        try {
+            JSONObject reply = new JSONObject(LocalHttp.post(TOKEN, "echo xb", true));
+            return reply.getInt("code") == 0 && "xb".equals(reply.optString("out").trim());
+        } catch (Exception e) { return false; }
+    }
 
     @Override
     protected void onCreate(Bundle b) {
         super.onCreate(b);
+        snapshots = new SceneFile(getFilesDir());
         wv = new WebView(this);
         wv.setBackgroundColor(Color.parseColor("#0a0c12"));
         WebSettings s = wv.getSettings();
         s.setJavaScriptEnabled(true);
         s.setDomStorageEnabled(true);
-        s.setAllowFileAccess(true);
+        s.setAllowFileAccess(false);
+        s.setAllowContentAccess(false);
+        s.setBlockNetworkLoads(true);
+        s.setAllowFileAccessFromFileURLs(false);
+        s.setAllowUniversalAccessFromFileURLs(false);
+        wv.setWebViewClient(new WebViewClient() {
+            @Override public boolean shouldOverrideUrlLoading(WebView v, WebResourceRequest req) {
+                return true; // openUrl handles explicit taps in the system browser.
+            }
+            @Override public WebResourceResponse shouldInterceptRequest(WebView v, WebResourceRequest req) {
+                String u = req.getUrl().toString();
+                if (ENTRY.equals(u) || u.matches("file:///android_asset/(js/[a-z0-9-]+[.]js|css/app[.]css)")) return null;
+                return new WebResourceResponse("text/plain", "UTF-8", new ByteArrayInputStream(new byte[0]));
+            }
+        });
         s.setTextZoom(100);
         s.setSupportZoom(false);
         wv.setWebChromeClient(new WebChromeClient());
@@ -68,7 +97,7 @@ public class MainActivity extends Activity {
         wv.setOverScrollMode(WebView.OVER_SCROLL_NEVER);
         wv.addJavascriptInterface(new Bridge(), "Native");
         setContentView(wv);
-        wv.loadUrl("file:///android_asset/index.html");
+        wv.loadUrl(ENTRY);
 
         // 通知权限（Android 13+ 才有这一项）
         if (android.os.Build.VERSION.SDK_INT >= 33
@@ -80,8 +109,11 @@ public class MainActivity extends Activity {
 
     private void startGuardian() {
         Intent it = new Intent(this, GuardianService.class);
-        if (android.os.Build.VERSION.SDK_INT >= 26) startForegroundService(it);
-        else startService(it);
+        try { startForegroundService(it); }
+        catch (RuntimeException e) {
+            getSharedPreferences(PREFS, 0).edit().putBoolean("guardian", false).apply();
+            runOnUiThread(() -> android.widget.Toast.makeText(this, "守护启动失败，请检查后台运行权限", android.widget.Toast.LENGTH_LONG).show());
+        }
     }
 
     private void stopGuardian() {
@@ -89,28 +121,41 @@ public class MainActivity extends Activity {
     }
 
     public class Bridge {
-        /** 拉远程配置（小斑改了配置文件，app 打开即生效，不用重装） */
-        @JavascriptInterface
-        public String fetchConfig() {
-            HttpURLConnection c = null;
+        @JavascriptInterface public void requestInfo(String kind, String id) {
+            if (closed) return;
             try {
-                URL u = new URL(API + "/file/tools-config.json");
-                c = (HttpURLConnection) u.openConnection();
-                c.setConnectTimeout(3000);
-                c.setReadTimeout(8000);
-                c.setRequestProperty("X-Token", TOKEN);
-                InputStream is = c.getInputStream();
-                ByteArrayOutputStream bo = new ByteArrayOutputStream();
-                byte[] buf = new byte[8192];
-                int n;
-                while ((n = is.read(buf)) > 0) bo.write(buf, 0, n);
-                is.close();
-                return new String(bo.toByteArray(), "UTF-8");
-            } catch (Exception e) {
-                return "";
-            } finally {
-                if (c != null) c.disconnect();
-            }
+                info.execute(() -> {
+                    if (closed) return;
+                    String output;
+                    try {
+                        if ("config".equals(kind)) output = LocalHttp.config(TOKEN);
+                        else if ("usageWeek".equals(kind)) output = usageWeek();
+                        else if ("apps".equals(kind)) output = apps();
+                        else output = "";
+                    } catch (Exception e) { output = ""; }
+                    respond("__info", id, output);
+                });
+            } catch (RejectedExecutionException full) { respond("__info", id, ""); }
+        }
+
+        @JavascriptInterface public void openUsageSettings() {
+            runOnUiThread(() -> {
+                if (closed) return;
+                try { startActivity(new Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS)); }
+                catch (RuntimeException e) {
+                    android.widget.Toast.makeText(MainActivity.this, "请在系统设置中查找使用情况访问", android.widget.Toast.LENGTH_LONG).show();
+                }
+            });
+        }
+
+        @JavascriptInterface public boolean milletOn() {
+            return getSharedPreferences(PREFS, 0).getBoolean("millet", false);
+        }
+        @JavascriptInterface public String milletStatus() {
+            return getSharedPreferences(PREFS, 0).getString("milletStatus","等待检查");
+        }
+        @JavascriptInterface public void setMillet(boolean on) {
+            getSharedPreferences(PREFS, 0).edit().putBoolean("millet", on).remove("milletStatus").apply();
         }
 
         @JavascriptInterface
@@ -125,78 +170,31 @@ public class MainActivity extends Activity {
             else stopGuardian();
         }
 
-        /* ---------- 场景事务快照：App 私有目录里一个固定文件，AtomicFile 原子写入 ----------
-         * 不开放任意路径；save 返回 OK 时已经落盘。
-         * load：state=none（没有）/ ok（text 是原文）/ corrupt（文件坏了，不能当没有）。 */
-        private static final String SCENE_TXN = "scene_txn.json";
-
-        @JavascriptInterface
-        public String saveSceneSnapshot(String json) {
-            if (json == null) return "err:empty";
-            try {
-                File f = new File(getFilesDir(), SCENE_TXN);
-                AtomicFile af = new AtomicFile(f);
-                FileOutputStream os = af.startWrite();
-                try {
-                    os.write(json.getBytes("UTF-8"));
-                    af.finishWrite(os);
-                } catch (Exception e) {
-                    try { af.failWrite(os); } catch (Exception ignored) {}
-                    return "err:" + e.getClass().getSimpleName() + ":" + e.getMessage();
-                }
-                return "ok";
-            } catch (Exception e) {
-                return "err:" + e.getClass().getSimpleName() + ":" + e.getMessage();
+        @JavascriptInterface public boolean beginWrite() {
+            synchronized (WRITES) {
+                UserManager users = getSystemService(UserManager.class);
+                return !closed && users != null && users.isSystemUser() && WRITES.begin(owner);
+            }
+        }
+        @JavascriptInterface public void endWrite() { WRITES.end(owner); }
+        @JavascriptInterface public String loadSceneSnapshot() { return snapshots.load(); }
+        @JavascriptInterface public String updateSceneSnapshot(String expected, String next) {
+            synchronized (WRITES) {
+                if (closed || !WRITES.owns(owner)) return "err:busy";
+                return snapshots.change(expected, next);
             }
         }
 
-        @JavascriptInterface
-        public String loadSceneSnapshot() {
-            try {
-                File f = new File(getFilesDir(), SCENE_TXN);
-                if (!f.exists()) return "{\"state\":\"none\"}";
-                AtomicFile af = new AtomicFile(f);
-                byte[] b = af.readFully();
-                JSONObject o = new JSONObject();
-                o.put("state", "ok");
-                o.put("text", new String(b, "UTF-8"));
-                return o.toString();
-            } catch (Exception e) {
-                try {
-                    JSONObject o = new JSONObject();
-                    o.put("state", "corrupt");
-                    o.put("error", String.valueOf(e.getMessage()));
-                    return o.toString();
-                } catch (Exception e2) {
-                    return "{\"state\":\"corrupt\"}";
-                }
-            }
-        }
-
-        @JavascriptInterface
-        public String clearSceneSnapshot() {
-            try {
-                File f = new File(getFilesDir(), SCENE_TXN);
-                if (f.exists() && !f.delete()) return "err:delete_failed";
-                return "ok";
-            } catch (Exception e) {
-                return "err:" + e.getMessage();
-            }
-        }
-
-        /** 用系统浏览器 / 对应 App 打开网址（充值页一键跳转） */
-        @JavascriptInterface
-        public void openUrl(final String url) {
-            if (url == null || url.length() < 6) return;
-            runOnUiThread(new Runnable() {
-                public void run() {
-                    try {
-                        Intent it = new Intent(Intent.ACTION_VIEW, android.net.Uri.parse(url));
-                        it.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                        startActivity(it);
-                    } catch (Exception e) {
-                        android.widget.Toast.makeText(MainActivity.this, "打不开这个网址", android.widget.Toast.LENGTH_SHORT).show();
-                    }
+        @JavascriptInterface public void openUrl(String url) {
+            if (url == null) return;
+            final Uri uri = Uri.parse(url);
+            if (!("https".equalsIgnoreCase(uri.getScheme()) || "http".equalsIgnoreCase(uri.getScheme()))
+                    || uri.getHost() == null || uri.getHost().isEmpty() || uri.getUserInfo() != null) return;
+            runOnUiThread(() -> {
+                if (closed) return;
+                try { startActivity(new Intent(Intent.ACTION_VIEW, uri).addCategory(Intent.CATEGORY_BROWSABLE)); }
+                catch (RuntimeException e) {
+                    android.widget.Toast.makeText(MainActivity.this, "打不开这个网址", android.widget.Toast.LENGTH_SHORT).show();
                 }
             });
         }
@@ -204,7 +202,7 @@ public class MainActivity extends Activity {
         /** 打开一个 App（服务体检卡的「打开 Termux」用） */
         @JavascriptInterface
         public void openApp(final String pkg) {
-            if (pkg == null) return;
+            if (!"com.termux".equals(pkg) || closed) return;
             runOnUiThread(new Runnable() {
                 public void run() {
                     try {
@@ -223,8 +221,7 @@ public class MainActivity extends Activity {
         }
 
         /** 最近 7 天屏幕使用时间（要「使用情况访问」权限） */
-        @JavascriptInterface
-        public String usageWeek() {
+        private String usageWeek() {
             try {
                 AppOpsManager aom = (AppOpsManager) getSystemService(Context.APP_OPS_SERVICE);
                 if (aom != null) {
@@ -242,11 +239,11 @@ public class MainActivity extends Activity {
                 cal.set(Calendar.MINUTE, 0);
                 cal.set(Calendar.SECOND, 0);
                 cal.set(Calendar.MILLISECOND, 0);
-                long today = cal.getTimeInMillis();
-                long DAY = 86400000L;
+                cal.add(Calendar.DAY_OF_YEAR, -6);
                 for (int d = 6; d >= 0; d--) {
-                    long start = today - d * DAY;
-                    long end = start + DAY;
+                    long start = cal.getTimeInMillis();
+                    cal.add(Calendar.DAY_OF_YEAR, 1);
+                    long end = Math.min(cal.getTimeInMillis(), System.currentTimeMillis());
                     List<UsageStats> list = usm.queryUsageStats(UsageStatsManager.INTERVAL_DAILY, start, end);
                     HashMap<String, Long> by = new HashMap<String, Long>();
                     if (list != null) {
@@ -299,8 +296,8 @@ public class MainActivity extends Activity {
         }
 
         /** 已安装并且有启动图标的应用，给「添加应用」用 */
-        @JavascriptInterface
-        public String apps() {            PackageManager pm = getPackageManager();
+        private String apps() {
+            PackageManager pm = getPackageManager();
             JSONArray arr = new JSONArray();
             try {
                 List<ApplicationInfo> list = pm.getInstalledApplications(PackageManager.GET_META_DATA);
@@ -316,61 +313,57 @@ public class MainActivity extends Activity {
             return arr.toString();
         }
 
-        /** 异步执行一条手机命令，跑完回调 window.__sh(id, json) */
-        @JavascriptInterface
-        public void run(final String cmd, final String cbId) {
-            pool.execute(new Runnable() {
-                public void run() {
-                    String res;
-                    try {
-                        res = post(cmd);
-                    } catch (Exception e) {
-                        try {
-                            JSONObject err = new JSONObject();
-                            err.put("code", -1);
-                            err.put("out", "");
-                            err.put("err", e.getClass().getSimpleName() + ": " + e.getMessage());
-                            res = err.toString();
-                        } catch (Exception e2) {
-                            res = "{\"code\":-1,\"out\":\"\",\"err\":\"encode\"}";
-                        }
-                    }
-                    final String out = res;
-                    runOnUiThread(new Runnable() {
-                        public void run() {
-                            wv.evaluateJavascript(
-                                    "window.__sh(" + JSONObject.quote(cbId) + "," + JSONObject.quote(out) + ")",
-                                    null);
-                        }
-                    });
-                }
+        @JavascriptInterface public void run(String cmd, String id) { submit(cmd, id, false); }
+        @JavascriptInterface public void runWrite(String cmd, String id) { submit(cmd, id, true); }
+    }
+
+    private void submit(String cmd, String id, boolean write) {
+        if (closed) return;
+        if (cmd == null || cmd.isEmpty() || cmd.length() > 262144 || (write && !WRITES.submitted(owner))) {
+            respond("__sh", id, "{\"code\":-1,\"out\":\"\",\"err\":\"rejected\"}");
+            return;
+        }
+        try {
+            (write ? changes : pool).execute(() -> {
+                String result;
+                try {
+                    if (closed) return;
+                    // If the foreground Android user changed after the last read, do not mutate user 0.
+                    String request = write ? "[ \"$(am get-current-user)\" = 0 ] || exit 125\n" + cmd : cmd;
+                    result = LocalHttp.post(TOKEN, request, "echo xb".equals(cmd));
+                } catch (Exception e) {
+                    result = "{\"code\":-1,\"out\":\"\",\"err\":\"outcome_unknown\"}";
+                } finally { if (write) WRITES.finished(owner); }
+                respond("__sh", id, result);
             });
+        } catch (RejectedExecutionException e) {
+            if (write) WRITES.finished(owner);
+            respond("__sh", id, "{\"code\":-1,\"out\":\"\",\"err\":\"busy\"}");
         }
     }
 
-    private String post(String cmd) throws Exception {
-        URL url = new URL(API + "/run");
-        HttpURLConnection c = (HttpURLConnection) url.openConnection();
-        c.setRequestMethod("POST");
-        c.setConnectTimeout(4000);
-        c.setReadTimeout(150000);
-        c.setDoOutput(true);
-        c.setRequestProperty("Content-Type", "application/json");
-        c.setRequestProperty("X-Token", TOKEN);
-        JSONObject body = new JSONObject();
-        body.put("cmd", cmd);
-        body.put("timeout", 120);
-        OutputStream os = c.getOutputStream();
-        os.write(body.toString().getBytes("UTF-8"));
-        os.close();
-        int code = c.getResponseCode();
-        InputStream is = code >= 200 && code < 300 ? c.getInputStream() : c.getErrorStream();
-        ByteArrayOutputStream bo = new ByteArrayOutputStream();
-        byte[] buf = new byte[8192];
-        int n;
-        while ((n = is.read(buf)) > 0) bo.write(buf, 0, n);
-        is.close();
-        return new String(bo.toByteArray(), "UTF-8");
+    private void respond(String handler, String id, String value) {
+        if (closed || id == null) return;
+        runOnUiThread(() -> {
+            if (closed || wv == null || !ENTRY.equals(wv.getUrl())) return;
+            wv.evaluateJavascript("window." + handler + "(" + JSONObject.quote(id) + "," + JSONObject.quote(value) + ")", null);
+        });
+    }
+
+    @Override protected void onDestroy() {
+        synchronized (WRITES) { closed = true; WRITES.end(owner); }
+        pool.shutdownNow();
+        info.shutdownNow();
+        changes.shutdown(); // release the lease in finally, even if the Activity was closed.
+        if (wv != null) {
+            wv.removeJavascriptInterface("Native");
+            wv.stopLoading();
+            if (wv.getParent() instanceof android.view.ViewGroup)
+                ((android.view.ViewGroup) wv.getParent()).removeView(wv);
+            wv.destroy();
+            wv = null;
+        }
+        super.onDestroy();
     }
 
     @Override

@@ -20,19 +20,53 @@
     ["ctrip.android.view", "携程"]
   ];
 
-  var FROZEN = {};   // 系统里真被冻着的包
+  var FROZEN = {}, known = false, refreshId = 0;
+  function protectedPkg(p){
+    return !XB.validPackage(p) || XB.protectedPackage(p);
+  }
   var changes = [];  // 名单变化订阅者
   var ALL = null;    // 已装应用缓存
 
+  var hadLocal = false;
   function load(){
     try{
       var v = JSON.parse(localStorage.getItem(KEY));
-      if(v && v.list) return v;
+      if(v && Array.isArray(v.list)){
+        hadLocal = true;
+        v.list = v.list.filter(function(it){ return it && XB.validPackage(it.pkg); });
+        v.list.forEach(function(it){ if(protectedPkg(it.pkg)) it.on=false; });
+        return v;
+      }
     }catch(e){}
-    return { list: DEFAULTS.map(function(a){ return {pkg: a[0], label: a[1]}; }) };
+    return { list: DEFAULTS.map(function(a){ return {pkg:a[0],label:a[1],on:false}; }) };
   }
   var D = load();
-  function save(){ localStorage.setItem(KEY, JSON.stringify(D)); }
+  function save(){
+    try{ localStorage.setItem(KEY, JSON.stringify(D)); hadLocal=true; return true; }
+    catch(e){ XB.toast("冻结名单保存失败，请检查存储空间"); return false; }
+  }
+
+  // 首页可以直接启动场景，名单不能依赖「应用」页是否已经打开。
+  // 记录最近收到的名单内容。只改时间戳、按钮或站点时保留本地选择。
+  XB.onConfig(function(cfg){
+    if(!Array.isArray(cfg.frozen)) return;
+    var next = cfg.frozen.map(function(x){
+      if(typeof x === "string") return {pkg:x,label:x};
+      var it = {pkg:x.pkg,label:x.label || x.pkg};
+      if(x.on === false) it.on=false;
+      return it;
+    });
+    var incoming=JSON.stringify(next), current=JSON.stringify(D.list);
+    if(incoming === D.remoteList) return;
+    var conflict = hadLocal && current !== incoming && current !== D.remoteList;
+    if(!conflict || confirm("本机冻结名单与下发配置不同。用新名单（"+next.length+" 个）替换本机名单（"+D.list.length+" 个）？取消会保留本机选择。")){
+      if(XB.activeTab === "apps") XB.closeSheet();
+      D.list=next;
+    }
+    D.remoteList=incoming;
+    if(!save()) XB.toast("本次配置仅临时生效，未能保存名单");
+    Apps.renderList();
+  });
 
   function fire(){
     var n = Apps.joinedCount();
@@ -54,7 +88,11 @@
     +     '</div>'
     +     '<button class="sw" id="gSw" onclick="Apps.toggleGuard()"></button>'
     +   '</div>'
-    +   '<div class="hint">开着的话，服务断了通知栏那行字会变成「服务断了」，你打开一下 Termux 就回来了。不会再自己把 Termux 弹出来。</div>'
+    +   '<div class="hint">连续两次命令检查失败才会提醒。下载等可选服务单独在状态页查看。</div>'
+    +   '<div class="row"><div class="info"><div class="nm">维护小米后台白名单</div>'
+    +   '<div class="pk" id="milletStat">可选 · 每 5 分钟核对</div></div>'
+    +   '<button class="sw" aria-label="维护小米后台白名单" id="milletSw" onclick="Apps.toggleMillet()"></button></div>'
+    +   '<div class="hint">守护运行时检查 Termux 和 Termux:API，如有缺失则尝试补回。关闭后停止维护，保留现有系统设置。</div>'
     + '</div>';
 
   var Apps = window.Apps = window.XB.apps = {
@@ -62,33 +100,14 @@
     mount: function(root){
       root.innerHTML = HTML;
       Apps.renderList();
-      XB.onConnect(function(online){ if(online) Apps.refresh(); });
-      XB.onConfig(function(cfg){
-        if(Array.isArray(cfg.frozen) && cfg.frozen.length){
-          D.list = cfg.frozen.map(function(x){
-            var o = (typeof x === "string") ? {pkg: x, label: x} : {pkg: x.pkg, label: x.label || x.pkg};
-            if(x && x.on === false) o.on = false;
-            return o;
-          });
-          save();
-          Apps.renderList();
-          fire();
-        }
-      });
+      XB.onConnect(function(online){ if(!online || XB.activeTab==="apps") Apps.refresh(); });
       Apps.initGuard();
     },
 
     /* ---------- 数据接口（给 scene 用） ---------- */
     list: function(){ return D.list; },
     joinedCount: function(){ return D.list.filter(function(x){ return x.on !== false; }).length; },
-    freezeCmd: function(undo){
-      /* 恢复时不管「这次不冻」与否，名单里的一律解冻；冻结时只冻参与的 */
-      return D.list.filter(function(x){ return undo || x.on !== false; }).map(function(x){
-        return undo ? "pm enable " + x.pkg + " >/dev/null 2>&1"
-                    : "pm disable-user --user 0 " + x.pkg + " >/dev/null 2>&1";
-      }).join("; ");
-    },
-    onChange: function(fn){ changes.push(fn); },
+    onChange: function(fn){ changes.push(fn); fn(Apps.joinedCount()); },
 
     /* ---------- 渲染 ---------- */
     renderList: function(){
@@ -96,7 +115,7 @@
       var cnt = XB.$("cnt");
       if(cnt) cnt.textContent = joinN + " / " + D.list.length + " 个参与";
       var box = XB.$("list");
-      if(!box) return;
+      if(!box){ fire(); return; }
       if(!D.list.length){
         box.innerHTML = '<div class="hint">名单空的，点下面加。</div>';
       }else{
@@ -105,7 +124,7 @@
           var join = (it.on !== false);
           return '<div class="row"><div class="info">'
                + '<div class="nm">' + XB.esc(it.label || it.pkg) + '</div>'
-               + '<div class="pk">' + XB.esc(it.pkg) + (frozen ? ' · 冻结中' : '') + (join ? '' : ' · 这次不冻') + '</div></div>'
+               + '<div class="pk">' + XB.esc(it.pkg) + (!known ? ' · 状态待核对' : frozen ? ' · 冻结中' : '') + (join ? '' : ' · 这次不冻') + '</div></div>'
                + '<button class="sw ' + (join ? 'on' : '') + '" onclick="Apps.toggleJoin(' + i + ')"></button>'
                + '<button class="dots" onclick="Apps.openItem(' + i + ')">⋯</button>'
                + '</div>';
@@ -115,10 +134,18 @@
     },
 
     refresh: function(){
-      if(!XB.online){ FROZEN = {}; Apps.renderList(); return; }
-      XB.sh("pm list packages -d | sed 's/package://'", function(r){
-        FROZEN = {};
-        (r.out || "").split(/\s+/).forEach(function(p){ if(p) FROZEN[p] = 1; });
+      var id=++refreshId;
+      known=false;
+      if(!XB.online){ Apps.renderList(); return; }
+      XB.sh("pm list packages -d --user 0",function(r){
+        if(id !== refreshId) return;
+        FROZEN={};
+        known=r.code===0;
+        (r.out || "").split(/\s+/).forEach(function(line){
+          if(!line) return;
+          if(!/^package:[\w.]+$/.test(line)){ known=false; return; }
+          FROZEN[line.slice(8)]=1;
+        });
         Apps.renderList();
       });
     },
@@ -126,8 +153,10 @@
     toggleJoin: function(i){
       var it = D.list[i];
       if(!it) return;
+      if(protectedPkg(it.pkg)){ XB.toast("这个应用需要保持运行"); return; }
+      var before=it.on;
       it.on = (it.on === false);
-      save();
+      if(!save()){ it.on=before; return; }
       Apps.renderList();
       var nm = it.label || it.pkg;
       if(it.on) XB.toast("已加回场景：" + nm);
@@ -142,7 +171,7 @@
       XB.openSheet(
           '<h2>' + XB.esc(it.label || it.pkg) + '</h2>'
         + '<div class="hint" style="margin:-6px 0 14px">' + XB.esc(it.pkg) + '</div>'
-        + (frozen
+        + (!known ? '<button class="btn ghost" onclick="XB.closeSheet();Apps.refresh()">重新读状态</button>' : frozen
             ? '<button class="btn primary" onclick="Apps.act(' + i + ',&quot;unfreeze&quot;)">立即解冻</button>'
             : '<button class="btn primary" onclick="Apps.act(' + i + ',&quot;freeze&quot;)">立即冻结</button>')
         + '<button class="btn ghost" onclick="Apps.toggleJoin(' + i + ');XB.closeSheet()">'
@@ -152,35 +181,45 @@
       );
     },
 
-    act: function(i, kind){
+    act: function(i, kind, remove){
       var it = D.list[i];
-      if(!it) return;
+      if(!it || !XB.validPackage(it.pkg) || (kind !== "freeze" && kind !== "unfreeze")) return;
+      var freeze=kind==="freeze", pkg=it.pkg;
+      if(freeze && protectedPkg(pkg)){ XB.toast("这个应用需要保持运行"); return; }
       XB.closeSheet();
-      if(!XB.online){ XB.toast("服务没连上，先打开 Termux"); return; }
-      if(XB.sceneEngine && XB.sceneEngine.isBusy()){ XB.toast("场景操作执行中，稍等"); return; }
-      XB.sh(kind === "freeze" ? ("pm disable-user --user 0 " + it.pkg) : ("pm enable " + it.pkg), function(r){
-        XB.toast((kind === "freeze" ? "已冻结 " : "已解冻 ") + (it.label || it.pkg)
-               + (r.code === 0 ? "" : "（失败：" + (r.err || r.out || "") + "）"));
-        Apps.refresh();
+      XB.writeAction(function(end){
+        var cmd=freeze ? "pm disable-user --user 0 " : "pm enable --user 0 ";
+        XB.sh(cmd+pkg,function(r){
+          XB.device.readEnabled([pkg],function(err,values){
+            var ok=r.code===0 && !err && values[pkg]===(freeze?3:1);
+            if(ok && remove && D.list.indexOf(it)>=0){
+              var idx=D.list.indexOf(it);
+              D.list.splice(idx,1);
+              if(!save()){
+                D.list.splice(idx,0,it);
+                end("已解冻，名单保存失败，保留该项");
+              }else end("已解冻并移除 "+it.label);
+            }else end(ok ? (freeze?"已冻结 ":"已解冻 ")+it.label : "状态未确认，保留名单并重新读取");
+            Apps.refresh();
+            if(window.Scene) Scene.refreshState();
+          });
+        },true);
       });
     },
 
     removeItem: function(i){
-      var it = D.list[i];
-      if(!it) return;
-      if(XB.sceneEngine && XB.sceneEngine.isBusy()){ XB.toast("场景操作执行中，稍等"); return; }
-      var wasFrozen = !!FROZEN[it.pkg];
-      D.list.splice(i, 1);
-      save();
+      var it=D.list[i];
+      if(!it || XB.writer.busy()) return;
+      if(!known && !confirm("暂时无法核对冻结状态。只从名单移除，不改变系统设置？")) return;
+      if(known && FROZEN[it.pkg]){
+        if(!confirm("该应用已被禁用。解冻成功后再移出名单？")) return;
+        return Apps.act(i,"unfreeze",true);
+      }
+      D.list.splice(i,1);
+      if(!save()){ D.list.splice(i,0,it); return; }
       XB.closeSheet();
       Apps.renderList();
-      if(wasFrozen && XB.online){
-        /* 移除时还冻着就顺手解冻，别让它孤零零冻在后台 */
-        XB.sh("pm enable " + it.pkg, function(){ Apps.refresh(); });
-        XB.toast("已从名单移除并解冻：" + (it.label || it.pkg));
-      }else{
-        XB.toast("已从名单移除：" + (it.label || it.pkg));
-      }
+      XB.toast("已从名单移除："+(it.label||it.pkg));
     },
 
     /* ---------- 添加应用 ---------- */
@@ -188,11 +227,16 @@
       XB.openSheet('<h2>添加应用</h2>'
         + '<input class="search" id="q" placeholder="搜名字或包名" oninput="Apps.filter()">'
         + '<div class="applist" id="applist"></div>');
-      if(ALL){ Apps.filter(); return; }
-      try{ ALL = JSON.parse(Native.apps()); }
-      catch(e){ ALL = []; }
-      ALL.sort(function(a, b){ return (a.label || "").localeCompare(b.label || "", "zh"); });
-      Apps.filter();
+      var panel=XB.$("applist");
+      if(panel) panel.textContent="正在读取应用…";
+      XB.info("apps",function(raw){
+        if(!panel || XB.$("applist")!==panel) return;
+        try{ ALL=JSON.parse(raw); }catch(e){ ALL=null; }
+        if(!Array.isArray(ALL)){ panel.textContent="获取失败，请重新打开"; return; }
+        ALL=ALL.filter(function(it){return it && !protectedPkg(it.pkg);});
+        ALL.sort(function(a,b){return (a.label || "").localeCompare(b.label || "", "zh");});
+        Apps.filter();
+      });
     },
 
     filter: function(){
@@ -214,9 +258,10 @@
     },
 
     add: function(pkg){
+      if(protectedPkg(pkg) || D.list.some(function(i){return i.pkg===pkg;})) return;
       var a = (ALL || []).filter(function(x){ return x.pkg === pkg; })[0] || {pkg: pkg, label: pkg};
       D.list.push({pkg: a.pkg, label: a.label});
-      save();
+      if(!save()){ D.list.pop(); return; }
       Apps.renderList();
       Apps.filter();
       XB.toast("已加入名单：" + a.label);
@@ -228,7 +273,21 @@
       try{ on = Native.guardianOn(); }catch(e){}
       var sw = XB.$("gSw"), st = XB.$("gStat");
       if(sw) sw.classList.toggle("on", !!on);
-      if(st) st.textContent = on ? "守护中" : "已关";
+      if(st) st.textContent = on ? "已启用" : "已关";
+      try{
+        var enabled=Native.milletOn();
+        XB.$("milletSw").classList.toggle("on",enabled);
+        XB.$("milletStat").textContent=!enabled ? "默认关闭 · 每 5 分钟核对" : on ? Native.milletStatus() : "守护已关，维护暂停";
+      }catch(e){}
+    },
+
+    toggleMillet:function(){
+      try{
+        var next=!Native.milletOn();
+        if(next && !confirm("允许守护服务维护小米后台白名单中的 Termux 与 Termux:API？")) return;
+        Native.setMillet(next);
+        Apps.initGuard();
+      }catch(e){ XB.toast("此版本不支持"); }
     },
 
     toggleGuard: function(){
@@ -236,8 +295,8 @@
       var on = !sw.classList.contains("on");
       try{ Native.setGuardian(on); }
       catch(e){ XB.toast("桥没通：" + e); return; }
-      sw.classList.toggle("on", on);
-      if(st) st.textContent = on ? "守护中" : "已关";
+      Apps.initGuard();
+      if(Native.guardianOn()!==on) return;
       XB.toast(on ? "守护开了：服务断了会提醒你" : "守护关了");
     }
   };
@@ -246,6 +305,7 @@
     id: "apps",
     label: "应用",
     icon: '<svg viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="4"/><path d="M4 12h16"/></svg>',
-    mount: Apps.mount
+    mount: Apps.mount,
+    show:function(){ Apps.initGuard(); Apps.refresh(); }
   });
 })();

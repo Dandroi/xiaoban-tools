@@ -26,11 +26,12 @@
   function loadList(){
     try{
       var a = JSON.parse(localStorage.getItem(KEY) || "[]");
-      return Array.isArray(a) ? a : [];
+      return Array.isArray(a) ? a.filter(function(it){return it && typeof it.name==="string";}) : [];
     }catch(e){ return []; }
   }
   function saveList(a){
-    try{ localStorage.setItem(KEY, JSON.stringify(a)); }catch(e){}
+    try{ localStorage.setItem(KEY, JSON.stringify(a)); return true; }
+    catch(e){ XB.toast("台账保存失败，请检查存储空间"); return false; }
   }
 
   /* ---------------- 复制（WebView 里 execCommand 能用就快，不能就让用户长按） ---------------- */
@@ -45,7 +46,7 @@
     var done = false;
     try{ done = document.execCommand("copy"); }catch(e){}
     document.body.removeChild(ta);
-    XB.toast(done ? (tip || "复制好了") : "没复制成功，长按下面这段自己拿：" + txt, done ? 1600 : 6000);
+    XB.toast(done ? (tip || "复制好了") : "未能复制，请在编辑框里长按复制");
   }
 
   function snapshot(){
@@ -55,6 +56,10 @@
 
   function publishStore(){
     if(!XB.store) return;
+    if(!S.ok && XB.store.get("proxy").data){
+      XB.store.set("proxy", {status:"stale",error:S.err || "暂时读不到代理状态"});
+      return;
+    }
     XB.store.set("proxy", {
       status: S.ok ? "ok" : "error",
       data: snapshot(),
@@ -64,7 +69,15 @@
   }
 
   /* ---------------- 读 Clash ---------------- */
+  var waiting = null;
   function read(cb){
+    if(waiting){ if(cb) waiting.push(cb); return; }
+    waiting=cb ? [cb] : [];
+    function finish(){
+      var callbacks=waiting;
+      waiting=null;
+      callbacks.forEach(function(fn){fn();});
+    }
     var C = "curl -s --max-time 5 " + CLASH;
     var cmd = C + "/proxies | grep -o '\"name\":\"[^\"]*\",\"now\":\"[^\"]*\"'; echo '##'; "
             + C + "/providers/proxies | grep -oE '\"(套餐到期|剩余流量|距离下次重置剩余)[^\"]*\"' | sort -u; echo '##'; "
@@ -74,7 +87,7 @@
       var out = r.out || "";
       if(!out || out.indexOf("##") < 0){
         S.ok = false; S.err = "没读到 Clash（梯子开着吗？接口 9090 没通）"; render();
-        if(cb) cb();
+        finish();
         return;
       }
       var parts = out.split("##");
@@ -93,6 +106,12 @@
         if(m) rules.push({ n: +m[1], name: m[2] });
       });
 
+      if(r.code !== 0 || (!groups.length && !rules.length && !info.length)){
+        S.ok=false; S.err="读不到代理状态，请检查服务和接口";
+        render();
+        finish();
+        return;
+      }
       S.ok = true; S.err = "";
       S.main = rules.length ? rules[0].name : "";
       var g = null;
@@ -121,7 +140,7 @@
         try{ S.domain = localStorage.getItem(KEY_LAST) || ""; }catch(e){ S.domain = ""; }
       }
       render();
-      if(cb) cb();
+      finish();
     });
   }
 
@@ -157,7 +176,7 @@
   function mainHtml(){
     if(!S.ok){
       return '<div class="nempty">' + XB.esc(S.err || "没读到 Clash 状态") + '</div>'
-           + '<div class="nact"><button onclick="XB.net.check()">再试一次</button></div>';
+           + '<div class="nact"><button onclick="XB.net.refresh()">再试一次</button></div>';
     }
     var bad = parseFloat(S.ratio || "1") > 1;
     var h = '<div class="nrow1">'
@@ -210,7 +229,9 @@
   }
 
   function render(){
-    publishStore();
+    if(waiting) publishStore();
+    var tip = document.getElementById("netTip");
+    if(tip) tip.textContent = S.ok ? "已读取" : "状态未知";
     var root = document.getElementById("netBody");
     if(!root) return;
     root.innerHTML = mainHtml() + '<div class="nsep">备用 / 自建</div>' + listHtml();
@@ -264,9 +285,8 @@
     openSite: function(){
       if(!S.domain){ XB.toast("没记录官网"); return; }
       var u = /^https?:/.test(S.domain) ? S.domain : "https://" + S.domain;
-      try{ Native.openUrl(u); }catch(e){
-        XB.sh("am start -a android.intent.action.VIEW -d '" + u.replace(/'/g, "") + "'", function(){});
-      }
+      if(!XB.webUrl(u)){ XB.toast("请核对地址"); return; }
+      try{ Native.openUrl(u); }catch(e){ XB.toast("未能打开浏览器"); }
     },
     copyDomain: function(){ copy(S.domain, "域名复制好了"); },
 
@@ -279,7 +299,7 @@
       };
       if(!it.name){ XB.toast("先给个名字"); return; }
       if(idx >= 0) arr[idx] = it; else arr.push(it);
-      saveList(arr);
+      if(!saveList(arr)) return;
       XB.closeSheet();
       render();
       XB.toast(idx >= 0 ? "改好了" : "记下了");
@@ -288,7 +308,7 @@
       var arr = loadList();
       if(idx < 0 || idx >= arr.length) return;
       arr.splice(idx, 1);
-      saveList(arr);
+      if(!saveList(arr)) return;
       XB.closeSheet();
       render();
       XB.toast("删了");
@@ -300,9 +320,8 @@
       var u = it.site || it.alt;
       if(!u){ XB.toast("这家没填地址"); return; }
       if(!/^https?:/.test(u)) u = "https://" + u;
-      try{ Native.openUrl(u); }catch(e){
-        XB.sh("am start -a android.intent.action.VIEW -d '" + u.replace(/'/g, "") + "'", function(){});
-      }
+      if(!XB.webUrl(u)){ XB.toast("请核对地址"); return; }
+      try{ Native.openUrl(u); }catch(e){ XB.toast("未能打开浏览器"); }
     },
     openSelf: function(i){
       var it = loadList()[i];
@@ -329,6 +348,6 @@
   });
 
   /* 连上服务之后补读一次（第一次可能 Termux 还没起来） */
-  XB.onConnect(function(on){ if(on && !S.ok) read(); });
+  XB.onConnect(function(on){ if(on && !S.ok && XB.activeTab==="stat") read(); });
 
 })();

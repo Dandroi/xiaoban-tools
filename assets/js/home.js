@@ -4,7 +4,7 @@
  */
 (function(){
 
-  var timer = null;
+  var timer = null, visible = false;
 
   function fmtSpeed(n){
     n = Number(n) || 0;
@@ -19,11 +19,12 @@
 
   /* 场景状态来自引擎对账（store.scene），不是「上次启用」的本地记录 */
   function sceneView(sc){
+    if(XB.checked===false) return {main:"正在核对场景",sub:"连接中"};
     var d = sc.data || {};
     var st = d.state || "idle";
     if(st === "active") return { main: sceneName(d.sceneId), sub: "已生效" };
     if(st === "drifted") return { main: sceneName(d.sceneId), sub: "状态偏离" };
-    if(st === "unknown") return { main: "场景状态未知", sub: "服务没连上" };
+    if(st === "unknown") return { main: "场景状态未知", sub: XB.online ? "未能核对" : "服务没连上" };
     if(st === "recovery_required") return { main: "有未完成的场景操作", sub: "按「退出场景」重试" };
     if(st === "user_mismatch") return { main: "场景状态异常", sub: "用户不匹配" };
     if(st === "corrupt") return { main: "场景快照损坏", sub: "先别启用新场景" };
@@ -33,13 +34,14 @@
   /* 根据各状态派生出需要注意的事（不改业务数据） */
   function deriveAlerts(){
     var a = [];
+    if(XB.checked===false) return a;
     if(!XB.online){
       a.push({ lv:"high", text:"服务没连上（cmdserver 没响）", sub:"打开一下 Termux 就回来了",
                act:"Stat.openTermux()", btn:"打开 Termux" });
       return a;
     }
     var dl = XB.store.get("download");
-    if(dl.data){
+    if(dl.data && dl.status==="ok"){
       var d = dl.data;
       if(d.errs) a.push({ lv:"warn", text:d.errs + " 个下载出错", act:"XB.nav.goto('dl')", btn:"去看看" });
       if(d.numActive || d.numWaiting){
@@ -54,8 +56,11 @@
         a.push({ lv:"info", text:t, act:"XB.nav.goto('dl')", btn:"去看看" });
       }
     }
+    if(dl.status==="stale") a.push({lv:"warn",text:"下载状态已过期",act:"XB.nav.goto('dl')",btn:"重试"});
     var h = XB.store.get("health");
-    if(h.status === "ok" && h.data && h.data.okN < h.data.total){
+    if(h.status==="ok" && h.data && h.data.optional && h.data.okN<h.data.total)
+      a.push({lv:"info",text:"命令正常，另有 "+(h.data.total-h.data.okN)+" 项未确认",act:"XB.nav.goto('stat')",btn:"看体检"});
+    if(h.status === "ok" && h.data && h.data.okN < h.data.total && !h.data.optional){
       var down = [];
       for(var p in (h.data.up || {})) if(h.data.up[p] === false) down.push(p);
       a.push({ lv:"warn", text:(h.data.total - h.data.okN) + " 个服务没起" + (down.length ? "：" + down.join(" / ") : ""),
@@ -87,27 +92,30 @@
 
     mount: function(root){
       root.innerHTML = '<div id="homeBody"></div>';
-      XB.store.sub(function(){ Home.render(); });
-      XB.onConnect(function(){ Home.render(); });
+      XB.store.sub(function(){ if(visible && !document.hidden) Home.render(); });
+      XB.onConnect(function(on){ if(visible){ Home.render(); if(on) Home.poll(); } });
       XB.onConfig(function(){ Home.render(); });
       Home.render();
     },
 
     show: function(){
+      visible=true;
       Home.render();
       if(window.Scene && Scene.refreshState) Scene.refreshState();
       Home.poll();
     },
 
     hide: function(){
+      visible=false;
       if(timer){ clearInterval(timer); timer = null; }
     },
 
     poll: function(){
       function pull(force){
+        if(!visible || !XB.online || document.hidden) return;
         if(XB.provider.has("download")) XB.provider.ensure("download");
         if(XB.provider.has("proxy")) XB.provider.refresh("proxy", force);
-        if(XB.provider.has("ai")) XB.provider.ensure("ai");
+        if(!XB.configBusy && XB.provider.has("ai")) XB.provider.ensure("ai");
         if(XB.provider.has("health")) XB.provider.ensure("health");
       }
       pull(true);                                   /* 进首页：梯子当前节点马上刷 */
@@ -116,8 +124,9 @@
     },
 
     reloadCfg: function(){
-      XB.refreshConfig(0);
-      XB.toast("配置刷新了");
+      if(!XB.refreshConfig(0,function(ok){
+        XB.toast(ok?"配置已同步":"未收到有效配置，保留当前设置");
+      })) XB.toast("正在同步配置");
     },
 
     render: function(){
@@ -140,11 +149,11 @@
          + '</div>';
 
       /* 2. 需要注意 */
-      var al = deriveAlerts();
+      var al = deriveAlerts(), checking=XB.checked===false;
       h += '<div class="card">'
-         +   '<div class="chead"><h3>需要注意</h3><span>' + (al.length ? al.length + " 条" : "都正常") + '</span></div>';
+         +   '<div class="chead"><h3>需要注意</h3><span>' + (checking ? "检查中" : al.length ? al.length + " 条" : "都正常") + '</span></div>';
       if(!al.length){
-        h += '<div class="hint" style="margin-top:2px">没有要处理的事。</div>';
+        h += '<div class="hint" style="margin-top:2px">' + (checking ? "正在检查本机命令服务…" : "没有要处理的事。") + '</div>';
       }else{
         al.forEach(function(x){
           h += '<div class="hact ' + x.lv + '" onclick="' + x.act + '">'
@@ -160,7 +169,7 @@
       var btns = XB.cfg().buttons || [];
       h += '<div class="card">'
          +   '<div class="chead"><h3>快捷操作</h3>'
-         +   '<span onclick="Home.reloadCfg()">⟳ 刷新配置</span></div>';
+         +   '<span onclick="Home.reloadCfg()">⟳ ' + XB.esc(XB.configSource || '刷新配置') + '</span></div>';
       if(btns.length){
         h += '<div class="quick">' + btns.map(function(b, i){
           return '<button class="qbtn" onclick="XB.actions.execute(' + i + ')">'
@@ -175,18 +184,18 @@
       var pr = XB.store.get("proxy"), ai = XB.store.get("ai");
       var flow = (pr.data && pr.data.ok) ? String(pr.data.flow || "").replace(/^剩余流量[：:]\s*/, "") : "";
       var node = (pr.data && pr.data.ok) ? (pr.data.node || "") : "";
-      var aiTxt = (ai.data && ai.data.text) ? ai.data.text : "—";
+      var aiTxt = (ai.data && ai.data.text) ? ai.data.text+(ai.status==="stale"?" · 上次":"") : "—";
 
       h += '<div class="hstats">'
          +   '<button class="hstat" onclick="XB.nav.goto(\'stat\')">'
          +     '<span>代理流量</span><b>' + XB.esc(flow || "—") + '</b>'
-         +     '<i>' + XB.esc(node || "没读到") + '</i></button>'
+         +     '<i>' + XB.esc((node || "没读到")+(pr.status==="stale"?" · 上次":"")) + '</i></button>'
          +   '<button class="hstat" onclick="XB.nav.goto(\'ai\')">'
          +     '<span>AI 余额</span><b>' + XB.esc(aiTxt) + '</b>'
          +     '<i>点开看明细</i></button>'
          + '</div>';
 
-      body.innerHTML = h;
+      if(body._last!==h){ body.innerHTML=h; body._last=h; }
     }
   };
 

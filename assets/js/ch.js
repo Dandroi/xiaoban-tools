@@ -26,11 +26,14 @@
   function loadList(){
     try{
       var v = JSON.parse(localStorage.getItem(SKEY));
-      if(v && v.length) return v;
+      if(Array.isArray(v)) return v.filter(function(x){return x && typeof x.name==="string";});
     }catch(e){}
     return defaults();
   }
-  function saveList(){ try{ localStorage.setItem(SKEY, JSON.stringify(LIST)); }catch(e){} }
+  function saveList(){
+    try{ localStorage.setItem(SKEY, JSON.stringify(LIST)); return true; }
+    catch(e){ XB.toast("渠道保存失败，请检查存储空间"); return false; }
+  }
 
   var pressT = null, pressMoved = false, pressFired = false;
 
@@ -58,9 +61,9 @@
       }
       box.innerHTML = LIST.map(function(s, i){
         return '<div class="site"'
-             + ' ontouchstart="CH.pressStart(' + i + ')" ontouchend="CH.pressEnd()" ontouchmove="CH.pressCancel()"'
+             + ' ontouchstart="CH.pressStart(' + i + ')" ontouchend="CH.pressEnd()" ontouchmove="CH.pressCancel()" ontouchcancel="CH.pressCancel()"'
              + ' onclick="CH.tap(' + i + ')">'
-             + '<div class="hd"><div class="av" style="background:' + XB.esc(s.c || "#5b6472") + '">'
+             + '<div class="hd"><div class="av" style="background:' + XB.esc(/^#[0-9a-f]{3,8}$/i.test(s.c) ? s.c : "#5b6472") + '">'
              + XB.esc((s.name || "?").slice(0, 1).toUpperCase()) + '</div>'
              + '<div class="nm">' + XB.esc(s.name) + '</div>'
              + (s.tag ? '<div class="tag">' + XB.esc(s.tag) + '</div>' : '')
@@ -85,17 +88,16 @@
     tap: function(i){
       if(pressFired){ pressFired = false; return; }
       if(pressMoved){ pressMoved = false; return; }
-      if(pressT){ clearTimeout(pressT); pressT = null; CH.open(i); }
+      CH.pressEnd();
+      CH.open(i);
     },
 
     open: function(i){
       var s = LIST[i];
       if(!s) return;
       if(!s.url){ XB.toast("这个渠道没填地址"); return; }
-      try{ Native.openUrl(s.url); return; }catch(e){}
-      XB.sh("am start -a android.intent.action.VIEW -d '" + String(s.url).replace(/'/g, "") + "'", function(r){
-        if(r.code !== 0) XB.toast("打不开：" + (r.err || r.out || "exit " + r.code));
-      });
+      if(XB.webUrl && !XB.webUrl(s.url)){ XB.toast("请填写完整的网页地址"); return; }
+      try{ Native.openUrl(s.url); }catch(e){ XB.toast("未能打开浏览器"); }
     },
 
     /* ---------- 添加 / 编辑 ---------- */
@@ -133,14 +135,18 @@
         o.c = "#5b6472";
         LIST.push(o);
       }
-      saveList();
+      if(!saveList()){
+        if(i>=0) LIST[i]=old; else LIST.pop();
+        return;
+      }
       XB.closeSheet();
       CH.render();
     },
 
     del: function(i){
-      LIST.splice(i, 1);
-      saveList();
+      if(i<0 || i>=LIST.length) return;
+      var old=LIST.splice(i,1)[0];
+      if(!saveList()){ LIST.splice(i,0,old); return; }
       XB.closeSheet();
       CH.render();
       XB.toast("删了");

@@ -9,9 +9,9 @@
 
   /* files 只用来拿文件名，所以只需要 path */
   var KEYS    = ['gid','status','totalLength','completedLength','downloadSpeed','files','errorMessage'];
-  var KEYS_NF = ['gid','status','totalLength','completedLength','downloadSpeed','errorMessage'];
 
   var _id = 0, _busy = false, _timer = null;
+  var adding=false;
   var _stopCache = [], _stopAt = 0;
 
   var ST = {active:'下载中', waiting:'排队中', paused:'已暂停',
@@ -63,6 +63,22 @@
   }
 
   /* ---------- RPC：一条 shell 里发一批，省往返 ---------- */
+  function validResult(method, result){
+    if(method==='aria2.getGlobalStat'){
+      return result && ['numActive','numWaiting','numStopped','downloadSpeed'].every(function(k){
+        return (typeof result[k]==='string' || typeof result[k]==='number') && /^\d+$/.test(result[k]);
+      });
+    }
+    if(method.indexOf('aria2.tell')===0){
+      return Array.isArray(result) && result.every(function(t){
+        return t && typeof t.gid==='string' && /^[a-zA-Z0-9]{1,64}$/.test(t.gid) &&
+          typeof t.status==='string' && Object.prototype.hasOwnProperty.call(ST,t.status);
+      });
+    }
+    if(method==='aria2.removeDownloadResult') return result==='OK';
+    return typeof result==='string' && result.length>0;
+  }
+
   function rpc(reqs, cb){
     var body = reqs.map(function(r){
       return {jsonrpc:'2.0', id:String(++_id), method:r.m, params:[TOKEN].concat(r.p || [])};
@@ -72,11 +88,25 @@
             + ' --data-binary @- ' + RPC;
     XB.sh(cmd, function(r){
       var out = (r.out || '').trim();
-      if(!out) { cb(null, '下载服务没起'); return; }
+      if(r.code!==0 || !out) { cb(null, '下载服务未响应'); return; }
       var arr;
       try{ arr = JSON.parse(out); }catch(e){ cb(null, '返回看不懂'); return; }
       if(!Array.isArray(arr)) arr = [arr];
-      cb(arr, null);
+      var byId=Object.create(null);
+      if(arr.length !== body.length || !arr.every(function(row){
+        if(!row || row.id == null || byId[row.id]) return false;
+        byId[row.id]=row;
+        return true;
+      })) return cb(null,'下载返回不完整');
+      var ordered = body.map(function(req){ return byId[req.id]; });
+      if(ordered.some(function(row){ return !row || (!row.error && row.result == null); }))
+        return cb(null,'下载响应不匹配');
+      // 批量清历史逐项统计，读取数据时一项失败就不能显示为零任务。
+      if(ordered.some(function(row, i){ return row.error && body[i].method !== 'aria2.removeDownloadResult'; }))
+        return cb(null,'下载服务返回错误');
+      if(ordered.some(function(row,i){return !row.error && !validResult(body[i].method,row.result);}))
+        return cb(null,'下载数据格式异常');
+      cb(ordered, null);
     });
   }
 
@@ -136,7 +166,7 @@
     if(!box) return;
     var all = [].concat(active).concat(waiting).concat(stopped);
     if(!all.length){
-      box.innerHTML = '<div class="dlempty">还没有任务<br><span>上面粘个直链就开下</span></div>';
+      box.innerHTML = stat ? '<div class="dlempty">还没有任务<br><span>上面粘个直链就开下</span></div>' : '<div class="dlempty">暂时无法获取任务</div>';
       return;
     }
     box.innerHTML = all.map(cardHtml).join('');
@@ -159,6 +189,9 @@
       _busy = false;
       if(err){
         paint([], [], _stopCache, null);
+        if(XB.store) XB.store.set('download', {status:XB.store.get('download').data?'stale':'error',error:err});
+        var head=XB.$('dlStat');
+        if(head) head.textContent='连不上下载服务 · '+err;
         return;
       }
       var stat    = (arr[0] || {}).result || {numActive:0, numWaiting:0, numStopped:0, downloadSpeed:0};
@@ -176,7 +209,9 @@
   function loop(){
     if(_timer) clearTimeout(_timer);
     _timer = setTimeout(function(){
-      if(XB.activeTab === 'dl' && !document.hidden) tick();
+      _timer=null;
+      if(XB.activeTab !== 'dl' || document.hidden) return;
+      if(XB.online) tick();
       loop();
     }, 2000);
   }
@@ -194,11 +229,11 @@
     act: function(gid, kind){
       if(kind === 'remove' && !confirm('删掉这个任务？已下的进度也没了')) return;
       if(kind === 'forget' && !confirm('从列表里清掉这条记录？（文件不动）')) return;
+      if(!Object.prototype.hasOwnProperty.call(ACT,kind) || !/^[a-zA-Z0-9]{1,64}$/.test(gid)) return;
       var fn = ACT[kind];
-      if(!fn) return;
       fn(gid, function(err){
         if(err) XB.toast('没成功：' + err);
-        else if(kind === 'forget') XB.toast('记录清掉了');
+        else if(kind === 'forget'){ _stopAt=0; XB.toast('记录清掉了'); }
         tick();
       });
     },
@@ -213,7 +248,7 @@
         var left = list.slice(), ok = 0;
         (function batch(){
           if(!left.length){
-            XB.toast('清了 ' + ok + ' 条');
+            XB.toast('已清 ' + ok + ' 条' + (ok<list.length?'，未确认 '+(list.length-ok)+' 条':''));
             _stopAt = 0;
             tick();
             return;
@@ -230,6 +265,7 @@
     },
 
     add: function(){
+      if(adding) return;
       var inp = XB.$('dlUrl');
       if(!inp) return;
       var u = (inp.value || '').trim();
@@ -242,10 +278,14 @@
         if(m && !/^magnet:/i.test(u)) opt.out = decodeURIComponent(m[1]);
       }catch(e){}
 
+      if(opt.out && (/[\/\\\u0000-\u001f]/.test(opt.out) || /^\.+$/.test(opt.out))){
+        XB.toast('文件名不合适，请换个链接'); return;
+      }
+      adding=true;
       one('aria2.addUri', [[u], opt], function(err){
+        adding=false;
         if(err){ XB.toast('加不上：' + err); return; }
-        inp.value = '';
-        inp.blur();
+        if(inp.value.trim()===u){ inp.value=''; inp.blur(); }
         XB.toast('加进去了，开始下');
         _stopAt = 0;
         tick();
@@ -295,10 +335,11 @@
       });
       XB.onConnect(function(online){
         if(!online) paint([], [], [], null);
+        else if(XB.activeTab==='dl' && !document.hidden) tick();
       });
     },
-    show: function(){ _stopAt = 0; tick(); }   /* 进页面就拉一次全量，之后轮询省流量 */
+    hide: function(){ clearTimeout(_timer); _timer=null; },
+    show: function(){ _stopAt = 0; tick(); loop(); }   /* 进页面就拉一次全量，之后轮询省流量 */
   });
 
-  loop();
 })();

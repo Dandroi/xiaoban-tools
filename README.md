@@ -1,91 +1,97 @@
-# 小斑工具（xiaoban-tools）
+# 小斑工具
 
-安卓小工具 App：把平时要靠 Termux 命令做的事（冻结应用、清后台、切设置、快捷按钮、下载面板、代理体检、AI 站余额）做成一个界面。
+在一台 Android 手机上管理游戏和省电场景、冻结名单、下载、服务体检与 AI 站点。界面使用 WebView 和本地 JavaScript，Android 层负责状态文件、应用列表、使用时间和前台守护。系统设置与应用启停由手机上另行部署的 Termux 命令服务执行。
 
-包名 `com.xiaoban.tools`，minSdk 26 / targetSdk 34。
+当前版本为 **1.2.0**，版本号 3。包名为 `com.xiaoban.tools`，minSdk 26，targetSdk 34。场景和设备写入仅支持 Android 主用户 0。
 
-> 这个 App 本身没有系统权限。真正的动作都发给手机上 Termux 里跑的本地服务（`http://127.0.0.1:9999/run`，带 `X-Token`），由它用 Android shell 权限执行。服务没跑 = 按钮失效。
+## 从 1.1 升级
 
-## 目录结构
-
-```
-AndroidManifest.xml
-build.sh                     无 Gradle 的打包脚本（aapt2 → javac → d8 → apksigner）
-res/                         图标、strings、styles
-src/com/xiaoban/tools/
-  MainActivity.java          WebView 壳 + JS bridge（Native.*）
-  GuardianService.java       前台守护服务：定时探本地服务是否存活
-  BootReceiver.java          开机/升级后拉起守护
-assets/
-  index.html                 页面骨架
-  css/app.css
-  js/core.js                 XB.* 核心：Native 桥、XB.sh、toast、sheet、分页注册、配置加载
-  js/nav.js                  四入口导航（首页/场景/工具/系统）+ Hub + 返回栈
-  js/store.js                XB.store / XB.provider：带 TTL、并发去重、失败保留旧值
-  js/home.js                 动态首页
-  js/actions.js              快捷操作统一入口
-  js/scene.js                场景页（游戏/省电/恢复）
-  js/scene-engine.js         场景事务引擎：激活/恢复/对账/reconcile
-  js/device.js               设备状态读取与写入：readState/applyPatch/verifyPatch
-  js/apps.js                 冻结名单、单应用操作、守护开关
-  js/ai.js                   AI 站余额与一键充值
-  js/ch.js                   渠道聚合
-  js/dl.js                   下载面板（aria2 JSON-RPC）
-  js/net.js                  代理/梯子信息与体检（Clash 9090）
-  js/stat.js                 状态页
-  js/boot.js                 启动入口
-test/                         Node 测试（极简 DOM stub，直接跑：node test/xxx.js）
-tools-config.json            本机真实配置（已 .gitignore，不进仓库）
-tools-config.example.json    脱敏示例配置
-```
+- 保留原签名和应用数据。若有活动场景，建议先退出，核对恢复成功再升级。遇到未完成记录请先确认旧操作结束，再点「退出场景」。不要清除应用数据，快照存放在应用私有目录。
+- 首次使用且没有配置冻结名单时，13 个推荐应用默认都不参与。已有选择会保留。下发名单和本机选择发生冲突时会请求确认。只有已安装、读得到状态的应用才能参与场景。
+- 守护默认开启。小米后台白名单维护独立控制，**升级后默认关闭**。需要时到「应用 → 常驻守护」打开，开启后约每 5 分钟核对一次 Termux 与 Termux:API。只支持能读懂该名单且已获得相应写入权限的小米设备。关掉维护会保留系统现有名单。
+- 旧的自定义按钮可以继续用。无法对应内置动作时，执行前会显示命令并要求确认。屏幕使用时间需在系统设置中允许「使用情况访问」。
 
 ## 构建
 
-需要 Android SDK build-tools 34、platforms android-34、javac，以及签名 keystore（路径和密码由环境变量指定）：
+需要 Bash 4.4+、zip、JDK 和 Android SDK（platforms/android-34、build-tools/34.0.0）。脚本从自身位置定位源码，支持 `ANDROID_SDK_ROOT` 或 `ANDROID_HOME`，用 `BUILD_TOOLS_VERSION` 可指定工具版本。在原手机的 ARM64 环境保留了 QEMU 路径兼容。
+
+先在本机准备签名文件，通过环境变量提供密码。示例从终端静默读取密码。
 
 ```bash
-KS=/path/pet.keystore KS_PASS=xxx bash build.sh
-# 输出 ./xiaoban-tools.apk
+export ANDROID_SDK_ROOT=/path/to/android-sdk
+export KS=/path/to/signing.keystore
+read -rs -p "Keystore password " KS_PASS
+export KS_PASS
+bash build.sh
+unset KS_PASS KEY_PASS
 ```
 
-## 运行依赖（手机上）
+密钥密码和库密码不同时另设 `KEY_PASS`。脚本在临时目录编译，验签和对齐检查通过后才替换根目录的 `xiaoban-tools.apk`。临时签名仅供验证构建，覆盖升级须用已安装版本的签名。请勿提交 APK、签名文件或本机配置。
 
-- Termux 里跑 cmdserver：`http://127.0.0.1:9999`
-  - `POST /run`：body 是 shell 命令，返回输出
-  - `GET /file/tools-config.json`：远程配置
-  - `GET /ping`
-- 其它可选本地服务：aria2 RPC 6800、Clash controller 9090、xbsrv 8894、表情服务 8420
-- `WRITE_SECURE_SETTINGS` 权限需要手动授予一次
+## 运行依赖和边界
 
-## 远程配置（tools-config.json）
+仓库仅包含 App。手机上的命令服务、执行代理、aria2 和代理控制器需另行部署。App 用 `X-Token` 访问 `http://127.0.0.1:9999`。
+
+| 接口 | 约定 |
+| --- | --- |
+| `POST /run` | 请求为包含 `cmd`、`timeout` 的 JSON，响应至少包含整数 `code` 和字符串 `out`，失败可带 `err` |
+| `GET /file/tools-config.json` | UTF-8 JSON，最大 512 KiB。配置加载失败会继续用上次有效数据 |
+| 命令可用性 | 通过 `/run` 核对 `echo xb` 的结果。守护约每 40 秒检查一次，连续两次失败才标记不可用 |
+| 可选服务 | 下载 6800、代理控制器 9090、表情 8420 等单独显示。HTTP 4xx 只说明服务可达 |
+
+WebView 只加载打包的本地页面，外部网页交由系统浏览器打开。应用仍信任本机命令服务、原生桥和配置来源。设备写入入口用于协调并发，普通命令接口仍能执行 shell。仓库沿用的服务令牌及签名默认值应视为公开信息。真实配置中的站点密钥会进入本机 WebView 存储，余额查询会把相应凭据交给本机服务。请勿将这些数据上传或写进日志。
+
+## 配置
+
+完整字段示例见 [tools-config.example.json](tools-config.example.json)。启动时先读取缓存，再异步拉取配置。回到前台时距上次尝试超过 60 秒会再次同步，也可在首页手动刷新。同步期间可以退出场景，启用场景、执行配置按钮和重置预设需等同步完成。
 
 ```json
 {
-  "version": 3,
-  "updated": "12-14 23:55",
-  "buttons": [{ "icon": "⏸", "title": "播放 / 暂停", "cmd": "cmd media_session dispatch play-pause", "ok": "音乐切了一下" }],
-  "frozen":  [{ "pkg": "com.taobao.taobao", "label": "淘宝", "on": true }],
-  "sites":   [{ "sid": "deepseek", "name": "DeepSeek", "kind": "deepseek", "key": "", "site": "...", "pay": "..." }]
+  "buttons": [
+    {"title": "播放 / 暂停", "action": "playPause"},
+    {"title": "屏幕常亮 10 分钟", "action": "screen10m", "confirm": true}
+  ],
+  "frozen": [{"pkg": "org.example.app", "label": "示例", "on": false}],
+  "sites": [{"sid": "deepseek", "name": "DeepSeek", "kind": "deepseek", "key": ""}]
 }
 ```
 
-App 打开时拉配置，失败用 localStorage 缓存；`buttons[].cmd` 是 shell 字符串，**这是本项目目前最大的安全边界问题**（配置来源只靠本地 9999 的 X-Token 保护）。
+- 内置动作有 `playPause`、`next`、`screen10m`、`screen30s`、`screenshot`、`volume80`。音量按设备范围计算，读不到范围时停止。
+- 省略 `frozen` 会保留原名单，传空数组表示清空。名单内省略 `on` 表示参与。受保护包、重复包名、错误字段类型会导致该次配置被拒绝。
+- 站点按 `sid` 匹配，缺少 `sid` 时按名称匹配。下发数据用于添加站点、补齐空字段，已有的本机密钥优先。
 
-## 安全要点
+## 场景和恢复
 
-- `Native.run(cmd, cbId)` 把任意 shell 交给本地 9999 服务执行；WebView 只加载本地 asset，外链走系统浏览器。
-- 本地令牌 `X-Token` 写在 `MainActivity.java`（常量）。
-- 仓库里不放任何真实 API key / keystore；`tools-config.example.json` 的 key 是空的。
+引擎将每次场景的原值、目标、用户和参与应用写入 `scene_txn.json`。阶段从 `prepared` 进入 `applying`，回读通过后成为 `active`。切换场景先恢复。重复点击当前场景只核对和修正偏离项所对应的场景设置，保留首次快照，不重复清后台。清后台造成的进程退出无法撤销。
 
-## 测试
+退出时按快照恢复系统设置，并区分应用原有的默认和显式启用状态。回读不完整、用户不匹配或文件已变化时保留快照。写入结果不确定时进入待恢复状态，App 无法判断外部服务是否已经停止旧命令。「重置为预设」会重新指定系统设置并解冻当前名单里的所有应用，请仅在确实需要时使用。
+
+## 源码入口
+
+| 目录 | 主要文件 |
+| --- | --- |
+| [Android 层](src/com/xiaoban/tools/) | MainActivity 提供桥，LocalHttp 处理请求，DeviceGate 协调写入，SceneFile 管理快照，GuardianService 和 GuardPolicy 负责守护，BootReceiver 处理重启 |
+| [页面](assets/js/) | boot、core、nav、store 管理启动、桥和页面状态。home、scene、apps、actions 对应主要入口 |
+| [设备与工具](assets/js/) | device 与 scene-engine 处理读写和恢复。dl、net、stat、ai、ch 处理下载、网络、统计、站点和渠道 |
+| [测试](test/) | 原有单模块测试、整页联动、Java 并发和可选 Android 文件检查 |
+
+## 验证
+
+用 Node.js 18+ 和 JDK 运行常规离线测试，无需安装 npm 包或连接手机。
 
 ```bash
-for t in test/*.js; do node "$t"; done
+bash test/run.sh
 ```
 
-## 现状
+可选文件测试需本机已有 Robolectric 的 Android 14 实现包。它使用包内的 AtomicFile 和 JSON 实现，以桌面 Java 替代系统文件同步调用。测试替身只在临时目录编译，不参与 APK 构建。
 
-- V1（2026-12-16）：四入口导航 + store/provider + 动态首页
-- V1.1a：`device.js` 设备状态读取/写入/回读
-- V1.1：`scene-engine.js` 场景快照 + 事务引擎（prepared→applying→active→restoring，失败补偿/recovery_required）
-- 下一步方向（待定）：03 智能场景编排引擎（WHEN/IF/THEN 自动规则）
+```bash
+ANDROID_ALL_JAR=/path/to/android-all-14-robolectric-10818077.jar bash test/check-android.sh
+```
+
+真机验收建议按以下顺序进行。
+
+1. 核对签名和本机名单。冷启动直接看首页与场景页，检查参与数、按钮和站点。仅刷新时间戳，确认本地选择未改变。
+2. 先用空名单测试场景进出，再选一个可临时停用的普通应用。核对进出前后的动画、亮度模式、免打扰和应用启用状态。避开正在运行的重要任务。
+3. 切到后台再回来，检查下载进度、状态页和返回键。停用某项可选服务时，核对守护没有把命令服务报成离线。
+4. 检查通知权限、系统使用情况授权和小米后台限制。若要验收中断恢复，在测试设备或模拟环境进行。

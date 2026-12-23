@@ -8,11 +8,6 @@
   function nameOf(pkg){
     if(pkg === "com.miui.home") return "桌面";
     if(pkg === "com.android.systemui") return "系统界面";
-    if(!APPNAME[pkg] && !nameOf._all){
-      nameOf._all = 1;
-      try{ JSON.parse(Native.apps()).forEach(function(a){ APPNAME[a.pkg] = a.label; }); }
-      catch(e){}
-    }
     return APPNAME[pkg] || pkg.split(".").pop();
   }
 
@@ -23,33 +18,29 @@
   }
 
   var SVCS = [
-    { p: 9999, n: "遥控命令" },
-    { p: 7913, n: "小斑的手" },
-    { p: 8420, n: "表情图" },
-    { p: 8894, n: "游戏下载" },
-    { p: 6800, n: "普通下载" },
-    { p: 9090, n: "梯子接口" }
+    {p:9999,n:"命令执行"}, {p:7912,n:"执行代理"}, {p:7913,n:"小斑的手"},
+    {p:8420,n:"表情图"}, {p:8894,n:"游戏下载"}, {p:6800,n:"普通下载"}, {p:9090,n:"代理接口"}
   ];
-
-  var SVC_CMD = "for p in 9999 7913 8420 8894 6800 9090; do "
-              + "printf '%s ' $p; "
-              + "curl -s -m 2 -o /dev/null -w '%{http_code}' http://127.0.0.1:$p/; echo; done";
+  var SVC_CMD = "for p in 9999 7912 7913 8420 8894 6800 9090; do "
+      + "case $p in 9999|7912) path=/ping;; 8420) path=/s/kaixin.png;; 8894) path=/health;; "
+      + "6800) path=/jsonrpc;; 9090) path=/version;; *) path=/;; esac; "
+      + "printf '%s ' $p; curl -s -m 2 -o /dev/null -w '%{http_code}' http://127.0.0.1:$p$path; echo; done";
 
   function parseSvc(out){
-    var up = {};
-    (out || "").split("\n").forEach(function(l){
-      var m = l.trim().match(/^(\d+)\s+(\d{3})$/);
-      if(m) up[m[1]] = (m[2] !== "000");
+    var codes={}, up={}, okN=0;
+    (out||"").split("\n").forEach(function(l){
+      var m=l.trim().match(/^(\d+)\s+(\d{3})$/);
+      if(m) codes[m[1]]=+m[2];
     });
-    var okN = 0;
-    SVCS.forEach(function(s){ if(up[String(s.p)]) okN++; });
-    return { up: up, okN: okN, total: SVCS.length };
+    SVCS.forEach(function(s){
+      // Receiving this reply proves the command path worked. A 4xx proves reachability only.
+      var code=codes[s.p];
+      up[s.p]=s.p===9999 || (code>=200 && code<300);
+      if(up[s.p]) okN++;
+    });
+    return {up:up,codes:codes,okN:okN,total:SVCS.length,optional:true};
   }
-
-  function publishHealth(h){
-    if(XB.store) XB.store.set("health", {status:"ok", data:h, updatedAt: Date.now()});
-  }
-
+  var weekId=0, statsId=0, svcId=0;
   var HTML =
       '<div id="netSlot"></div>'
     + '<div class="stats4" id="stats4">'
@@ -82,24 +73,28 @@
     mount: function(root){
       root.innerHTML = HTML;
       if(XB.net && XB.net.mount) XB.net.mount(XB.$("netSlot"));
-      Stat.load();
-      Stat.svc();
-      Stat.week();
+      // 进入页面时 show 会统一加载其余数据。
     },
     show: function(){
-      if(XB.net && XB.net.refresh) XB.net.refresh();
+      if(Stat.shown && XB.net && XB.net.refresh) XB.net.refresh();
+      Stat.shown = true;
       Stat.load();
       Stat.svc();
       Stat.week();
     },
 
     load: function(){
+      var req=++statsId;
       XB.sh("grep MemAvailable /proc/meminfo | tr -s ' ' | cut -d' ' -f2; "
           + "cat /sys/class/thermal/thermal_zone0/temp; "
           + "dumpsys battery | grep '  level'; "
           + "dumpsys activity processes | grep -o 'ProcessRecord{[^}]*}' | sort -u | wc -l", function(r){
+        if(req!==statsId) return;
         var L = (r.out || "").split("\n").map(function(x){ return x.trim(); }).filter(Boolean);
-        if(L.length < 4) return;
+        if(r.code!==0 || L.length!==4){
+          ["sMem","sTemp","sBat","sProc"].forEach(function(id){if(XB.$(id)) XB.$(id).textContent="—";});
+          return;
+        }
         var kb = parseInt(L[0], 10) || 0;
         var mem = XB.$("sMem"), temp = XB.$("sTemp"), bat = XB.$("sBat"), proc = XB.$("sProc");
         if(mem) mem.innerHTML = (kb / 1048576).toFixed(1) + "<small>G</small>";
@@ -115,21 +110,24 @@
     svc: function(){
       var tip = XB.$("svcTip");
       if(tip) tip.textContent = "检查中…";
-      XB.sh(SVC_CMD, function(r){
-        var h = parseSvc(r.out);
-        var up = h.up;
-        var html = SVCS.map(function(s){
-          var on = up[String(s.p)];
-          if(on === undefined) on = false;
-          return '<div class="svc' + (on ? " on" : "") + '">'
-               + '<i class="dot ' + (on ? "ok" : "bad") + '"></i>'
-               + '<div><b>' + XB.esc(s.n) + '</b><span>' + s.p + (on ? " 在线" : " 没起") + '</span></div>'
-               + '</div>';
+      var request=++svcId;
+      XB.provider.refresh("health",true,function(err,h){
+        if(request!==svcId) return;
+        var grid=XB.$("svcGrid");
+        if(err || !h){
+          if(tip) tip.textContent="未能核对";
+          if(grid) grid.textContent="命令服务无响应，无法检查其他服务";
+          return;
+        }
+        var html=SVCS.map(function(s){
+          var on=h.up[s.p], code=h.codes[s.p];
+          var label=on ? "正常" : code>=400 && code<500 ? "可达 "+code :
+            code===0 ? "未连接" : code ? "异常 "+code : "未知";
+          return '<div class="svc'+(on?' on':'')+'"><i class="dot '+(on?'ok':code>=500?'bad':'')+'"></i>'
+            +'<div><b>'+XB.esc(s.n)+'</b><span>'+s.p+' '+label+'</span></div></div>';
         }).join("");
-        var grid = XB.$("svcGrid");
-        if(grid) grid.innerHTML = html;
-        if(tip) tip.textContent = h.okN + " / " + SVCS.length + " 在线";
-        publishHealth(h);
+        if(grid) grid.innerHTML=html;
+        if(tip) tip.textContent=h.okN+" / "+h.total+" 已确认";
       });
     },
 
@@ -146,27 +144,31 @@
       var tip = XB.$("usageTip");
       if(tip) tip.textContent = "读取中…";
       var n = new Date(), d = n.getFullYear() + "-" + ("0" + (n.getMonth() + 1)).slice(-2) + "-" + ("0" + n.getDate()).slice(-2);
-      var cmd = "dumpsys usagestats > /data/local/tmp/us.txt 2>/dev/null; "
-          + "sed -n 's/.*time=\"'" + d + "' \\([0-9][0-9]*\\):\\([0-9][0-9]*\\):\\([0-9][0-9]*\\)\".*type=ACTIVITY_RESUMED.*package=\\([a-zA-Z0-9._]*\\).*/\\1 \\2 \\3 \\4/p' /data/local/tmp/us.txt "
+      var cmd = "dumpsys usagestats 2>/dev/null | "
+          + "sed -n 's/.*time=\"'" + d + "' \\([0-9][0-9]*\\):\\([0-9][0-9]*\\):\\([0-9][0-9]*\\)\".*type=ACTIVITY_RESUMED.*package=\\([a-zA-Z0-9._]*\\).*/\\1 \\2 \\3 \\4/p' "
           + "| awk '$4!=\"com.miui.home\" && $4!=\"com.android.systemui\" {t=$1*3600+$2*60+$3; p=$4; if(!(p in last)||t-last[p]>=180)c[p]++; last[p]=t} END{for(p in c)print c[p],p}' "
           + "| sort -rn | head -10";
       XB.sh(cmd, function(r){
+        if(r.code!==0){ if(tip) tip.textContent="读取失败"; return; }
         var lines = (r.out || "").split("\n").map(function(x){ return x.trim(); }).filter(Boolean);
         if(!lines.length){
-          if(tip) tip.textContent = "今天还没记录";
+          if(tip) tip.textContent = "未读到记录";
           var box0 = XB.$("usageRows");
-          if(box0) box0.innerHTML = '<div class="empty">今天还没点开过 App</div>';
+          if(box0) box0.innerHTML = '<div class="empty">未匹配到系统记录，可能是系统格式不同</div>';
           return;
         }
-        XB.$("usageRows").innerHTML = lines.map(function(l){
-          var m = l.match(/^(\d+)\s+(\S+)$/);
-          if(!m) return "";
-          var cnt = +m[1];
-          return '<div class="r"><i>' + XB.esc(nameOf(m[2])) + '</i>'
-               + '<b>' + cnt + '<small>次</small></b></div>';
-        }).join("");
-        if(tip) tip.textContent = "今天 " + d.slice(5) + " · 隔 3 分钟算新一次";
-        XB.toast("读完了");
+        XB.info("apps",function(raw){
+          try{ JSON.parse(raw).forEach(function(a){APPNAME[a.pkg]=a.label;}); }catch(e){}
+          XB.$("usageRows").innerHTML = lines.map(function(l){
+            var m = l.match(/^(\d+)\s+(\S+)$/);
+            if(!m) return "";
+            var cnt = +m[1];
+            return '<div class="r"><i>' + XB.esc(nameOf(m[2])) + '</i>'
+                 + '<b>' + cnt + '<small>次</small></b></div>';
+          }).join("");
+          if(tip) tip.textContent = "今天 " + d.slice(5) + " · 隔 3 分钟算新一次";
+          XB.toast("读完了");
+        });
       });
     },
 
@@ -174,8 +176,12 @@
     week: function(){
       var box = XB.$("wkBody"), tip = XB.$("wkTip");
       if(!box) return;
-      var raw = "";
-      try{ if(window.Native && Native.usageWeek) raw = Native.usageWeek(); }catch(e){}
+      var req=++weekId;
+      XB.info("usageWeek",function(raw){
+        if(req===weekId) Stat.renderWeek(raw,box,tip);
+      });
+    },
+    renderWeek:function(raw,box,tip){
       var j = null;
       try{ j = JSON.parse(raw); }catch(e){}
       if(!j || j.error){
@@ -209,19 +215,15 @@
       }).join("") + '</div>';
       if(today.top && today.top.length){
         html += '<div class="hint" style="margin-top:10px">今天最多：' + today.top.slice(0, 3).map(function(a){
-          return XB.esc(a.n) + ' ' + fmtMin(a.ms);
+          return XB.esc(Array.isArray(a) ? a[0] : a.n) + ' ' + fmtMin(Array.isArray(a) ? a[1] : a.ms);
         }).join(" · ") + '</div>';
       }
       box.innerHTML = html;
     },
 
     askUsage: function(){
-      XB.toast("正在开权限…", 3000);
-      XB.sh("cmd appops set com.xiaoban.tools GET_USAGE_STATS allow; echo ok", function(r){
-        var ok = (r.out || "").indexOf("ok") >= 0;
-        XB.toast(ok ? "开好了，正在重新读" : "没开成，看看是不是服务没连上");
-        Stat.week();
-      });
+      try{ Native.openUsageSettings(); }
+      catch(e){ XB.toast("在系统设置中为小斑工具开启使用情况访问"); }
     }
   };
 
@@ -230,7 +232,7 @@
     ttl: 60 * 1000,
     fetch: function(done){
       XB.sh(SVC_CMD, function(r){
-        if(r.code !== 0 && !r.out){ done("服务没响应"); return; }
+        if(r.code !== 0 || !r.out){ done("服务没响应"); return; }
         done(null, parseSvc(r.out));
       });
     }

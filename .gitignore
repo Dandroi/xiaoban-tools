@@ -6,3 +6,14 @@ backup/
 
 # 含本机 API key 的真实配置，只有 tools-config.example.json 进仓库
 tools-config.json
+
+# 私有签名文件、本机环境和工具配置
+*.keystore
+*.jks
+*.p12
+*.pfx
+*.pem
+.env
+.env.*
+!.env.example
+local.properties

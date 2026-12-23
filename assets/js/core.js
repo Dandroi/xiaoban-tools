@@ -14,35 +14,110 @@ function $(id){ return document.getElementById(id); }
 XB.$ = $;
 
 XB.esc = function(s){
-  return String(s || "").replace(/[<>&"]/g, function(c){
+  return String(s == null ? "" : s).replace(/[<>&"]/g, function(c){
     return {"<":"&lt;", ">":"&gt;", "&":"&amp;", '"':"&quot;"}[c];
   });
 };
 
 /* ---------- 桥：往手机服务发一条命令 ---------- */
-var _pending = {}, _seq = 0;
+var _pending = Object.create(null), _seq = 0, _session = Math.random().toString(36).slice(2);
 
+function request(kind, send, cb, ms){
+  var id = _session + "-" + (++_seq), timer;
+  var failed = kind === "info" ? "" : {code:-1, out:"", err:"outcome_unknown"};
+  function complete(value){
+    if(!_pending[id]) return;
+    delete _pending[id];
+    clearTimeout(timer);
+    cb(value);
+  }
+  _pending[id] = {kind:kind, finish:complete};
+  timer = setTimeout(function(){ complete(failed); }, ms);
+  try{ send(id); }catch(e){
+    if(!_pending[id]) throw e;
+    complete(failed);
+  }
+}
 window.__sh = function(id, raw){
-  var cb = _pending[id];
-  if(!cb) return;
-  delete _pending[id];
-  var r;
-  try{ r = JSON.parse(raw); }catch(e){ r = {code:-1, out:"", err:"parse"}; }
-  cb(r);
+  var entry = _pending[id], r;
+  if(!entry || entry.kind !== "sh") return;
+  try{ r=JSON.parse(raw); }catch(e){}
+  if(!r || !Number.isInteger(r.code) || typeof r.out !== "string")
+    r={code:-1, out:"", err:"outcome_unknown"};
+  entry.finish(r);
+};
+window.__info = function(id, value){
+  var entry = _pending[id];
+  if(entry && entry.kind === "info") entry.finish(typeof value === "string" ? value : "");
+};
+XB.sh = function(cmd, cb, write){
+  request("sh", function(id){
+    if(write && Native.runWrite) Native.runWrite(cmd, id);
+    else Native.run(cmd, id);
+  }, cb || function(){}, cmd === "echo xb" ? 10000 : 160000);
+};
+XB.info = function(kind, cb){
+  if(typeof Native !== "undefined" && Native.requestInfo){
+    request("info", function(id){ Native.requestInfo(kind,id); }, cb, 15000);
+  }else{
+    // Offline harness and the v1.1 bridge.
+    var raw="";
+    try{ raw=kind==="config" ? Native.fetchConfig() : Native[kind](); }catch(e){}
+    cb(raw);
+  }
 };
 
-XB.sh = function(cmd, cb){
-  var id = "c" + (++_seq);
-  _pending[id] = cb || function(){};
-  try{ Native.run(cmd, id); }
-  catch(e){ delete _pending[id]; (cb || function(){})({code:-1, out:"", err:"bridge"}); }
+// A scene owns one lease throughout capture, mutation, verification and compensation.
+var _writing = false;
+XB.writer = {
+  busy:function(){ return _writing; },
+  begin:function(){
+    if(_writing) return false;
+    try{ if(Native.beginWrite && !Native.beginWrite()) return false; }
+    catch(e){ return false; }
+    _writing=true;
+    return true;
+  },
+  end:function(){
+    if(!_writing) return;
+    _writing=false;
+    try{ if(Native.endWrite) Native.endWrite(); }catch(e){}
+  }
+};
+// 单项操作也要避开上次未完成的写入。peek 在持有写入权时同步读取文件。
+XB.beginAction = function(){
+  if(!XB.online){ XB.toast("命令服务没连上"); return false; }
+  if(!XB.writer.begin()){ XB.toast("设备忙或当前并非主用户"); return false; }
+  if(!XB.sceneEngine || !XB.sceneEngine.peek) return true;
+  var allowed=false;
+  try{
+    XB.sceneEngine.peek(function(err,tx){
+      allowed=!err && (!tx || (tx.userId===0 && tx.phase==="active"));
+    });
+  }catch(e){}
+  if(!allowed){
+    XB.writer.end();
+    XB.toast("请先到场景页核对并处理上次的快照");
+  }
+  return allowed;
+};
+XB.writeAction = function(run){
+  if(!XB.beginAction()) return;
+  var finished=false;
+  function finish(msg){
+    if(finished) return;
+    finished=true;
+    XB.writer.end();
+    if(msg) XB.toast(msg);
+  }
+  try{ run(finish); }catch(e){ finish("操作中断，请核对实际状态"); }
 };
 
 /* ---------- 提示条 ---------- */
 XB.toast = function(msg, ms){
   var t = $("toast");
   if(!t) return;
-  t.innerHTML = msg;
+  t.textContent = String(msg || "");
   t.classList.add("on");
   clearTimeout(t._t);
   t._t = setTimeout(function(){ t.classList.remove("on"); }, ms || 2600);
@@ -57,6 +132,7 @@ XB.openSheet = function(html){
 XB.closeSheet = function(){
   $("mask").classList.remove("on");
   $("sheet").classList.remove("on");
+  $("sheetBody").innerHTML = "";
 };
 
 /* ---------- 页面注册 ----------
@@ -67,62 +143,37 @@ XB.closeSheet = function(){
 XB.page = function(def){ if(def && def.id) XB.pages[def.id] = def; return def; };
 XB.tab = function(def){ XB.page(def); XB.tabs.push(def); return def; };
 
-XB.mountTabs = function(){
-  var views = $("views"), bar = $("tabbar");
-  XB.tabs.forEach(function(t, i){
-    var sec = document.createElement("section");
-    sec.className = "tab" + (i === 0 ? " on" : "");
-    sec.id = "tab-" + t.id;
-    views.appendChild(sec);
-
-    var b = document.createElement("button");
-    if(i === 0) b.className = "on";
-    b.setAttribute("data-tab", t.id);
-    b.innerHTML = (t.icon || "") + "<span>" + XB.esc(t.label) + "</span>";
-    b.onclick = function(){ XB.goto(t.id); };
-    bar.appendChild(b);
-  });
-  XB.tabs.forEach(function(t){
-    try{ t.mount && t.mount($("tab-" + t.id)); }
-    catch(e){ if(window.console) console.warn("mount " + t.id + " failed", e); }
-  });
-  XB.activeTab = XB.tabs.length ? XB.tabs[0].id : "";
-};
-
-XB.goto = function(id){
-  var target = null;
-  XB.tabs.forEach(function(t){ if(t.id === id) target = t; });
-  if(!target) return;
-  XB.activeTab = id;
-  var secs = document.querySelectorAll(".tab");
-  for(var i = 0; i < secs.length; i++) secs[i].classList.toggle("on", secs[i].id === "tab-" + id);
-  var btns = document.querySelectorAll(".tabbar button");
-  for(var j = 0; j < btns.length; j++) btns[j].classList.toggle("on", btns[j].getAttribute("data-tab") === id);
-  window.scrollTo(0, 0);
-  try{ target.show && target.show(); }
-  catch(e){ if(window.console) console.warn("show " + id + " failed", e); }
-};
+XB.goto = function(id){ if(XB.nav) XB.nav.goto(id); };
 
 /* ---------- 连接状态（谁是"在线"只有一个答案，放 core） ---------- */
 XB.onConnect = function(fn){ XB.hooks.connect.push(fn); };
-XB.onConfig = function(fn){ XB.hooks.config.push(fn); };
+XB.onConfig = function(fn){
+  XB.hooks.config.push(fn);
+  if(XB._cfgFired) fn(XB.cfg());
+};
 
 XB.setOn = function(online){
-  XB.online = online;
+  var changed=!XB.checked || XB.online !== online;
+  XB.online=online;
+  XB.checked=true;
   var d = $("dot"), s = $("stateTxt");
   if(d) d.className = "dot " + (online ? "ok" : "bad");
   if(s) s.textContent = online ? "已连接" : "服务没连上";
+  if(!changed) return;
   XB.hooks.connect.forEach(function(fn){
     try{ fn(online); }catch(e){ if(window.console) console.warn("connect hook failed", e); }
   });
 };
 
 XB.check = function(){
+  if(XB.checking || document.hidden) return;
+  XB.checking=true;
   var s = $("stateTxt"), d = $("dot");
   if(s) s.textContent = "检查中";
   if(d) d.className = "dot";
   XB.sh("echo xb", function(r){
-    XB.setOn(r.code === 0 && (r.out || "").indexOf("xb") >= 0);
+    XB.checking=false;
+    XB.setOn(r.code === 0 && (r.out || "").trim() === "xb");
   });
 };
 
@@ -130,38 +181,74 @@ XB.check = function(){
 var _cfg = null, _cfgRaw = "", _cfgAt = 0;
 XB.cfg = function(){ return _cfg || {}; };
 
-/* 解析失败或结构不对就保留上一份配置，不拿坏配置覆盖好配置 */
-XB.loadConfig = function(){
-  var raw = "";
-  try{ raw = Native.fetchConfig(); }catch(e){}
-  var changed = false;
-  if(raw && raw.length > 2 && raw !== _cfgRaw){
-    try{
-      var j = JSON.parse(raw);
-      if(j && typeof j === "object"){
-        _cfg = j;
-        _cfgRaw = raw;
-        changed = true;
-        localStorage.setItem("xb_tools_cfg", raw);
-      }
-    }catch(e){}
-  }
-  if(!_cfg){
-    var cached = localStorage.getItem("xb_tools_cfg");
-    if(cached){ try{ var c = JSON.parse(cached); if(c && typeof c === "object") _cfg = c; }catch(e){} }
-  }
-  _cfgAt = Date.now();
-  if(changed || !XB._cfgFired){
-    XB._cfgFired = true;
-    XB.hooks.config.forEach(function(fn){
-      try{ fn(_cfg || {}); }catch(e){ if(window.console) console.warn("config hook failed", e); }
-    });
-  }
+XB.validPackage=function(p){
+  return typeof p==="string" && /^[a-zA-Z][a-zA-Z0-9_]*(\.[a-zA-Z][a-zA-Z0-9_]*)+$/.test(p);
+};
+XB.protectedPackage=function(p){
+  return ["com.xiaoban.tools","com.termux","com.termux.api","com.android.systemui","com.android.settings",
+    "com.android.phone","com.miui.home","com.android.launcher3","com.miui.securitycenter"].indexOf(p)>=0;
 };
 
-/* 回前台 / 手动刷新时用：minGap 毫秒内不重复拉 */
-XB.refreshConfig = function(minGap){
-  if(minGap && Date.now() - _cfgAt < minGap) return false;
-  XB.loadConfig();
+XB.webUrl=function(u){
+  if(typeof u!=="string" || !/^https?:\/\/[^\s"'<>\\]+$/i.test(u)) return false;
+  try{ var url=new URL(u);return !!url.hostname && !url.username && !url.password; }
+  catch(e){ return false; }
+};
+function validConfig(j){
+  function record(x){ return !!x && typeof x==="object" && !Array.isArray(x); }
+  if(!record(j) || !["buttons","frozen","sites"].some(function(k){return k in j;})) return false;
+  if("buttons" in j && (!Array.isArray(j.buttons) || !j.buttons.every(function(b){
+    return record(b) && typeof b.title==="string" && (!("cmd" in b) || typeof b.cmd==="string") &&
+      (!("action" in b) || typeof b.action==="string") && (!("confirm" in b) || typeof b.confirm==="boolean");
+  }))) return false;
+  if("sites" in j && (!Array.isArray(j.sites) || !j.sites.every(function(s){
+    return record(s) && typeof s.name==="string" && ["sid","key","url","site","pay","kind","c"].every(function(k){
+      return !(k in s) || typeof s[k]==="string";
+    });
+  }))) return false;
+  var seen = Object.create(null);
+  return !("frozen" in j) || (Array.isArray(j.frozen) && j.frozen.every(function(it){
+    var p=record(it) ? it.pkg : it;
+    if(record(it) && "on" in it && typeof it.on!=="boolean") return false;
+    if(!XB.validPackage(p) || XB.protectedPackage(p) || seen[p]) return false;
+    seen[p]=true;
+    return true;
+  }));
+}
+
+function receiveConfig(raw){
+  var j;
+  try{ j=JSON.parse(raw); }catch(e){ return false; }
+  if(!validConfig(j)) return false;
+  if(raw === _cfgRaw) return true;
+  _cfg=j;
+  _cfgRaw=raw;
+  XB._cfgFired=true;
+  XB.hooks.config.forEach(function(fn){
+    try{ fn(j); }catch(e){ if(window.console) console.warn("config hook failed",e); }
+  });
   return true;
+}
+XB.loadConfig = function(cb){
+  if(XB.configBusy) return false;
+  XB.configBusy=true;
+  _cfgAt=Date.now();
+  if(!_cfg){
+    try{ receiveConfig(localStorage.getItem("xb_tools_cfg") || ""); }catch(e){}
+  }
+  XB.info("config", function(raw){
+    var ok=receiveConfig(raw);
+    if(ok){
+      try{ localStorage.setItem("xb_tools_cfg",raw); }catch(e){ XB.toast("本次配置已加载，未能缓存"); }
+    }
+    XB.configBusy=false;
+    XB.configSource=ok ? "已同步" : (_cfg ? "用上次配置" : "本机设置");
+    if(window.Home) Home.render();
+    if(cb) cb(ok);
+  });
+  return true;
+};
+XB.refreshConfig = function(minGap, cb){
+  if(minGap && Date.now() - _cfgAt < minGap) return false;
+  return XB.loadConfig(cb);
 };
