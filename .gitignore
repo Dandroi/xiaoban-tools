@@ -1,0 +1,8 @@
+# 构建产物与备份
+build/
+backup/
+*.apk
+*.idsig
+
+# 含本机 API key 的真实配置，只有 tools-config.example.json 进仓库
+tools-config.json

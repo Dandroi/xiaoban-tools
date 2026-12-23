@@ -1,0 +1,80 @@
+{
+ "version": 3,
+ "updated": "12-14 23:55",
+ "buttons": [
+  {
+   "icon": "⏯",
+   "title": "播放 / 暂停",
+   "cmd": "cmd media_session dispatch play-pause",
+   "ok": "音乐切了一下"
+  },
+  {
+   "icon": "⏭",
+   "title": "下一首",
+   "cmd": "cmd media_session dispatch next",
+   "ok": "跳下一首"
+  },
+  {
+   "icon": "💡",
+   "title": "屏幕常亮",
+   "cmd": "settings put system screen_off_timeout 600000",
+   "ok": "10 分钟内不熄屏"
+  },
+  {
+   "icon": "🌙",
+   "title": "恢复熄屏",
+   "cmd": "settings put system screen_off_timeout 30000",
+   "ok": "30 秒熄屏已恢复"
+  },
+  {
+   "icon": "📸",
+   "title": "截屏",
+   "cmd": "screencap -p /sdcard/DCIM/Screenshots/xb_$(date +%H%M%S).png",
+   "ok": "存到截图相册了"
+  },
+  {
+   "icon": "🔊",
+   "title": "音量 80%",
+   "cmd": "cmd media_session volume --stream 3 --set 120",
+   "ok": "音量调到 80%"
+  }
+ ],
+ "sites": [
+  {
+   "sid": "deepseek",
+   "name": "DeepSeek",
+   "kind": "deepseek",
+   "key": "",
+   "c": "#4d6bfe",
+   "site": "https://platform.deepseek.com",
+   "pay": "https://platform.deepseek.com/top_up"
+  },
+  {
+   "sid": "minimax",
+   "name": "MiniMax",
+   "kind": "minimax",
+   "key": "",
+   "c": "#e0453c",
+   "site": "https://platform.minimaxi.com",
+   "pay": "https://platform.minimaxi.com"
+  },
+  {
+   "sid": "siliconflow",
+   "name": "硅基流动",
+   "kind": "none",
+   "key": "",
+   "c": "#6b5cff",
+   "site": "https://cloud.siliconflow.cn",
+   "pay": "https://cloud.siliconflow.cn"
+  },
+  {
+   "sid": "volcengine",
+   "name": "火山引擎",
+   "kind": "none",
+   "key": "",
+   "c": "#1664ff",
+   "site": "https://console.volcengine.com/ark",
+   "pay": "https://console.volcengine.com/ark"
+  }
+ ]
+}
